@@ -1,0 +1,506 @@
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { margin: 0; height: 100%; background: #0f2a30; color: #eef3f4;
+             font: 17px/1.4 system-ui, sans-serif; }
+section[hidden], [hidden] { display: none !important; }
+button { font: inherit; color: inherit; border: 0; border-radius: 12px; padding: 12px 16px;
+         background: #24525b; }
+button:active { filter: brightness(1.25); }
+button.haupt { background: #c46a32; color: #fff; font-weight: 600; }
+input[type=text], input[type=search], input[type=password], input:not([type]) { font: inherit; width: 100%; padding: 10px 12px; margin-top: 4px;
+         border-radius: 10px; border: 1px solid #3c6c75; background: #163a41; color: inherit; }
+
+/* ---------------- Start */
+/* Zwei Seiten nebeneinander: Home links, Karte rechts. Wechsel = seitliches Schieben. */
+#start, #fahrt { position: fixed; inset: 0; transition: transform .3s cubic-bezier(.2, .8, .2, 1); will-change: transform; }
+#start { padding: 16px; display: flex; flex-direction: column; gap: 14px; overflow-y: auto;
+         background: #0f2a30; transform: translateX(0); }
+#fahrt { transform: translateX(100%); }
+body.zeigt-fahrt #start { transform: translateX(-100%); }
+body.zeigt-fahrt #fahrt { transform: translateX(0); }
+body.raus-links #start { transform: translateX(-100%); }
+body.ohne-animation #start, body.ohne-animation #fahrt { transition: none; }
+header { display: flex; align-items: center; gap: 14px; }
+header h1 { flex: 1; }
+header img { width: 64px; height: 64px; border-radius: 18px; }
+header h1 { margin: 0; font-size: 30px; letter-spacing: .5px; }
+#kacheln-alle, #routenliste, #favliste { display: flex; flex-direction: column; gap: 8px; }
+#routenliste:empty, #favliste:empty { display: none; }
+.kachel { display: flex; align-items: center; gap: 8px; padding: 4px 6px 4px 2px; min-height: 48px;
+          background: #c46a32; color: #fff; border-radius: 14px; position: relative; user-select: none;
+          -webkit-user-select: none; -webkit-touch-callout: none; }
+.kachel:active:not(.gezogen) { filter: brightness(1.12); }
+.kachel .name { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 8px; }
+.kachel b { font-size: 17px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kachel small { color: #ffe6d3; font-size: 14px; flex: none; }
+.kachel .griff { color: #ffd3b5; font-size: 24px; padding: 4px 8px; touch-action: none; }
+.kachel .bearbeiten { background: rgba(0, 0, 0, .18); color: #fff; padding: 6px 12px; flex: none; }
+.kachel.gezogen { z-index: 10; box-shadow: 0 10px 24px rgba(0, 0, 0, .45); transition: none !important; }
+.kachel.halten { animation: halten .7s linear; }
+@keyframes halten { to { filter: brightness(.8); } }
+button.rund { width: 52px; height: 52px; padding: 0; border-radius: 50%; font-size: 34px; line-height: 1;
+              background: #c46a32; color: #fff; font-weight: 700; }
+.leer { color: #a9c3c7; }
+#einstellungen { background: #163a41; border-radius: 14px; padding: 12px 14px; }
+#einstellungen summary { font-weight: 600; }
+#einstellungen[open] { display: flex; flex-direction: column; gap: 12px; }
+#einstellungen label { display: block; }
+.schalter { display: flex !important; align-items: center; gap: 10px; }
+.schalter input { width: 22px; height: 22px; }
+#startstatus { color: #a9c3c7; margin: 0; white-space: pre-line; }
+#startstatus.fehler { color: #ff8f7a; }
+
+/* ---------------- Fahrt */
+#karte { position: absolute; inset: 0; background: #dfe5e6; }
+/* Ankunft: kleines Feld unten rechts neben den Knöpfen */
+#oben { position: absolute; right: 10px; bottom: 14px; z-index: 1000; max-width: calc(100% - 276px); min-width: 112px;
+        background: rgba(15, 42, 48, .93); border-radius: 14px; padding: 6px 12px; text-align: center;
+        box-shadow: 0 2px 8px rgba(0,0,0,.3); }
+#ankunft { font-size: 24px; font-weight: 800; line-height: 1.1; }
+#rest { font-size: 12.5px; color: #d4e2e4; line-height: 1.3; }
+#rest .stau { color: #ffb27a; font-weight: 700; }
+/* Abbiegekachel oben, kompakt */
+#anweisung { position: relative;
+             background: #1d6b3a; color: #fff; border-radius: 14px; padding: 5px 10px 5px 4px;
+             display: flex; align-items: center; gap: 6px; box-shadow: 0 3px 10px rgba(0,0,0,.3); }
+#anweisung .pfeilbox .pfeil { width: 50px; height: 50px; display: block; }
+#anweisung .atext { flex: 1; min-width: 0; }
+#anweisung .abstand { font-size: 24px; font-weight: 800; line-height: 1.05; }
+#anweisung .strasse { font-size: 15px; font-weight: 600; line-height: 1.2; overflow: hidden;
+                      display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; }
+#anweisung .danach { flex: none; display: flex; flex-direction: column; align-items: center;
+                     background: rgba(0,0,0,.22); border-radius: 10px; padding: 2px 5px 1px; }
+#anweisung .danach small { font-size: 10px; opacity: .85; }
+#anweisung .danach .pfeil { width: 30px; height: 30px; }
+#warnung { position: absolute; left: 10px; right: 10px; bottom: 84px; z-index: 1000;
+           background: #c0392b; color: #fff; border-radius: 12px; padding: 9px; text-align: center;
+           font-size: 17px; font-weight: 700; }
+#unten { position: absolute; left: 10px; bottom: 14px; z-index: 1000; display: flex; gap: 8px; }
+#unten button { width: 56px; height: 56px; padding: 0; font-size: 24px; border-radius: 50%;
+                background: rgba(15, 42, 48, .93); box-shadow: 0 2px 8px rgba(0,0,0,.3); }
+#fahrtstatus { position: absolute; right: 10px; bottom: 84px; z-index: 1000; max-width: 70%;
+               background: rgba(15, 42, 48, .85); border-radius: 10px; padding: 4px 10px;
+               font-size: 13px; color: #d4e2e4; }
+#fahrtstatus:empty { display: none; }
+
+.zielmarke { width: 18px; height: 18px; border-radius: 50%; background: #c0392b; border: 3px solid #fff; }
+
+/* ---------------- Home: laufende Fahrt, Suche, Favoriten, Sortieren */
+h2 { margin: 6px 0 -4px; font-size: 14px; text-transform: uppercase; letter-spacing: 1px; color: #8fb2b8; }
+button.zweit { background: #24525b; font-weight: 600; }
+.suche { position: relative; }
+.suche input { margin: 0; font-size: 18px; }
+#treffer { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+#treffer:empty { display: none; }
+#treffer .trefferzeile { display: flex; gap: 6px; }
+#treffer .hin { flex: 1; min-width: 0; text-align: left; background: #1b434b; padding: 12px 14px; }
+#treffer .hin b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#treffer .fav { flex: none; width: 54px; padding: 0; font-size: 26px; background: #1b434b; color: #f2c14e; }
+#treffer small { display: block; color: #a9c3c7; }
+
+/* ---------------- Favorit bearbeiten */
+#favzurueck { position: absolute; left: 10px; bottom: 22px; z-index: 1000; box-shadow: 0 2px 8px rgba(0,0,0,.35); }
+#favtreffer { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; max-height: 30vh; overflow-y: auto; }
+#favtreffer:empty { display: none; }
+#favtreffer button { text-align: left; background: #1b434b; padding: 10px 12px; }
+#favtreffer small { display: block; color: #a9c3c7; }
+.favpin { width: 26px; height: 26px; border-radius: 50% 50% 50% 0; background: #c46a32; border: 3px solid #fff;
+          transform: rotate(-45deg); box-shadow: 0 2px 6px rgba(0,0,0,.4); }
+
+/* ---------------- Menü nach langem Druck auf eine Kachel */
+#menue { position: fixed; inset: 0; z-index: 3000; background: rgba(0, 0, 0, .45); display: flex; align-items: flex-end; }
+#menue[hidden] { display: none !important; }
+#menue .blatt { width: 100%; background: #163a41; border-radius: 18px 18px 0 0; padding: 14px 14px 20px;
+                display: flex; flex-direction: column; gap: 8px; animation: hoch .22s cubic-bezier(.2, .8, .2, 1); }
+#menue b { font-size: 18px; padding: 2px 4px 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#menue button { text-align: left; background: #1f4b53; font-size: 17px; }
+#menue button.gefahr { color: #ff9b8a; }
+#menue button.abbrechen { text-align: center; background: transparent; color: #a9c3c7; }
+#menue button small { display: block; font-size: 13px; font-weight: 400; color: #a9c3c7; margin-top: 3px; }
+@keyframes hoch { from { transform: translateY(100%); } to { transform: none; } }
+
+/* Zurück-Knopf immer oben links, in Wieselfarbe */
+.rundknopf { position: absolute; left: 10px; top: 10px; z-index: 1001; width: 56px; height: 56px; padding: 0;
+             border-radius: 50%; background: #c46a32; color: #fff; font-size: 34px; font-weight: 700; line-height: 1;
+             box-shadow: 0 2px 8px rgba(0,0,0,.35); }
+#unten #zurueck { background: #c46a32; color: #fff; font-size: 34px; font-weight: 700; line-height: 1; }
+#unten svg, #rechts svg, #links svg { width: 30px; height: 30px; display: block; margin: auto; }
+/* rechte Spalte unter der Abbiegekachel: hell/dunkel, zentrieren */
+#rechts { position: absolute; right: 10px; top: 92px; z-index: 1000; display: flex; flex-direction: column; gap: 8px; }
+#links { position: absolute; left: 10px; top: 92px; z-index: 1000; }
+#rechts button, #links button { width: 52px; height: 52px; padding: 0; font-size: 24px; border-radius: 50%;
+                 background: rgba(15, 42, 48, .93); box-shadow: 0 2px 8px rgba(0,0,0,.3); }
+#rechts #dunkel { color: #f2c14e; }
+/* Neigungsregler: dezente Bahn über dem Knopf, nur solange man ihn benutzt */
+#kippbahn { position: absolute; left: 10px; top: 154px; z-index: 1002; width: 52px; height: 210px;
+            display: flex; justify-content: center; touch-action: none; animation: einblenden .15s ease-out; }
+#kippbahn[hidden] { display: none; }
+#kippbahn .spur { position: relative; width: 8px; height: 100%; border-radius: 4px; background: rgba(15, 42, 48, .55);
+                  box-shadow: 0 0 0 1px rgba(255,255,255,.25); }
+#kippbahn .griff { position: absolute; left: 50%; width: 26px; height: 26px; margin: -13px 0 0 -13px; border-radius: 50%;
+                   background: #c46a32; border: 3px solid #fff; box-shadow: 0 2px 6px rgba(0,0,0,.35); }
+#kipp.aktiv { background: #c46a32; }
+#links #kipp, #unten #pinwahl { color: #eef3f4; }
+#kipp { touch-action: none; }
+@keyframes einblenden { from { opacity: 0; } to { opacity: 1; } }
+
+/* MapLibre: Zuschreibung klein halten, eigene Position flach auf der Karte */
+#karte .maplibregl-ctrl-attrib { font-size: 10px; }
+.ich { width: 60px; height: 60px; }
+.ich svg { width: 60px; height: 60px; display: block; }
+.ich .ohne, .ich.ohne-richtung .mit { display: none; }
+.ich.ohne-richtung .ohne { display: block; }
+
+#einstellungen select { font: inherit; width: 100%; padding: 10px 12px; margin-top: 4px; border-radius: 10px;
+                        border: 1px solid #3c6c75; background: #163a41; color: inherit; }
+#unten #routeedit { font-size: 24px; }
+body.zeigt-fahrt.raus-links #fahrt { transform: translateX(-100%); }
+
+/* Suchfeld mit eigenem Löschknopf */
+.suchfeldbox input::-webkit-search-cancel-button { -webkit-appearance: none; display: none; }
+
+/* Tipp auf die Fahrkarte: Menü wie im Planer */
+.orts-popup .maplibregl-popup-content { background: #0f2a30; color: #eef3f4; border-radius: 14px; padding: 12px 14px;
+                                        box-shadow: 0 8px 24px rgba(0,0,0,.45); }
+.orts-popup .maplibregl-popup-tip { display: none; }
+.orts-popup .maplibregl-popup-close-button { color: #a9c3c7; font-size: 20px; padding: 0 6px; }
+.ortsmenue .adr { font-size: 15px; font-weight: 600; margin: 0 16px 10px 0; line-height: 1.3; }
+.ortsmenue .knoepfe { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.ortsmenue button { border: 0; border-radius: 10px; padding: 11px 8px; font: inherit; font-size: 15px; font-weight: 700;
+                    background: #c46a32; color: #fff; }
+.ortsmenue button[data-a="fav"], .ortsmenue button[data-a="zeigen"] { background: #24525b; }
+.ortsmenue button.breit { grid-column: 1 / -1; background: #1d6b3a; }
+
+/* Ring-Effekt beim Halten auf der Route (Anker setzen) – wie im Planer */
+.ring { position: fixed; left: 0; top: 0; width: 0; height: 0; pointer-events: none; z-index: 4000; }
+.ring span, .ring b { position: absolute; left: -45px; top: -45px; width: 90px; height: 90px; border-radius: 50%; }
+.ring span { border: 3px solid #c46a32; animation: welle 1.2s ease-out infinite; }
+.ring span:nth-child(2) { animation-delay: .4s; }
+.ring span:nth-child(3) { animation-delay: .8s; }
+.ring b { left: -30px; top: -30px; width: 60px; height: 60px; border: 3px solid #c46a32; background: rgba(196, 106, 50, .18); }
+@keyframes welle { from { transform: scale(.3); opacity: 1; } to { transform: scale(1.5); opacity: 0; } }
+.etikett { position: fixed; left: 0; top: 0; z-index: 4001; pointer-events: none; white-space: nowrap;
+           background: #14363d; color: #fff; font-weight: 700; font-size: 14px; padding: 6px 11px;
+           border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,.35); }
+/* Kartennachweis über das Ankunftsfeld schieben */
+#karte .maplibregl-ctrl-bottom-right { bottom: 78px; }
+/* Zielen mit dem Finger: Infokasten neben der Nadel, nach dem Loslassen mit Optionen */
+.zielinfo { position: fixed; left: 0; top: 0; z-index: 4001; pointer-events: none; white-space: pre-line;
+            max-width: 220px; background: #14363d; color: #fff; font-weight: 700; font-size: 14px; line-height: 1.3;
+            padding: 6px 11px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,.4); }
+.zielinfo[hidden] { display: none; }
+.zielinfo.offen { pointer-events: auto; width: 264px; max-width: 264px; padding: 10px 12px 12px; animation: aufklappen .18s cubic-bezier(.2, .8, .2, 1); }
+.zielinfo .adr { margin: 0 26px 9px 0; font-size: 14px; }
+.zielinfo .zu { position: absolute; right: 4px; top: 4px; width: 34px; height: 34px; padding: 0; border-radius: 50%;
+                background: transparent; color: #a9c3c7; font-size: 18px; }
+.zielinfo .knoepfe { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+.zielinfo .knoepfe button { padding: 11px 4px; border-radius: 12px; color: #fff; font-weight: 800; font-size: 15px; white-space: nowrap; }
+.zielinfo .knoepfe button.breit { grid-column: 1 / -1; }
+.zielinfo .anker { background: #1d6b3a; }
+.zielinfo .ziel { background: #c46a32; }
+#unten #pinwahl.aktiv { background: #c46a32; }
+@keyframes aufklappen { from { transform-origin: left center; opacity: 0; } to { opacity: 1; } }
+
+/* ---------------- Fahrkarte, Anordnung unten: ‹ Nadel | Zeitkasten (Tipp = hell/dunkel) | ✎ Neigung */
+.knopfreihe { position: absolute; bottom: 14px; z-index: 1000; display: flex; gap: 8px; }
+#unten { left: 10px; }
+#untenrechts { right: 10px; }
+.knopfreihe button { width: 56px; height: 56px; padding: 0; font-size: 24px; border-radius: 50%;
+                     background: rgba(15, 42, 48, .93); box-shadow: 0 2px 8px rgba(0,0,0,.3); color: #eef3f4; }
+.knopfreihe svg { width: 30px; height: 30px; display: block; margin: auto; }
+#unten #zurueck { background: #c46a32; color: #fff; font-size: 34px; font-weight: 700; line-height: 1; }
+#oben { left: 50%; right: auto; transform: translateX(-50%); max-width: calc(100% - 280px); min-width: 0;
+        width: calc(100% - 280px); text-align: center; padding: 6px 6px; cursor: pointer; user-select: none; }
+#oben:active { filter: brightness(1.25); }
+#rest { font-size: 12px; }
+#zentrieren { position: absolute; left: 50%; bottom: 96px; transform: translateX(-50%); z-index: 1000;
+              width: 52px; height: 52px; padding: 0; font-size: 24px; border-radius: 50%;
+              background: rgba(15, 42, 48, .93); box-shadow: 0 2px 8px rgba(0,0,0,.3); color: #eef3f4; }
+#zentrieren[hidden] { display: none; }
+#kippbahn { top: auto; left: auto; right: 10px; bottom: 80px; width: 56px; }
+#warnung { bottom: 156px; }
+#fahrtstatus { right: auto; left: 50%; transform: translateX(-50%); bottom: 156px; max-width: 86%; white-space: nowrap; }
+#karte .maplibregl-ctrl-bottom-right { bottom: 76px; }
+#kippbahn { bottom: 92px; }
+
+/* Anker ziehen auf der Fahrkarte: gleiche Optik wie im Planer (blauer Ring, Nadel über dem Finger) */
+.ring span { border-color: #2563eb; }
+.ring b { border-color: #2563eb; background: rgba(37, 99, 235, .15); }
+.fingernadel { width: 28px; height: 38px; filter: drop-shadow(0 2px 4px rgba(0,0,0,.45)); }
+.fingernadel svg { width: 28px; height: 38px; display: block; }
+.zielinfo { white-space: pre-line; }
+
+/* Dunkle Karte: Knöpfe und Zeitkasten hell, damit sie sich abheben */
+#fahrt.dunkel .knopfreihe button, #fahrt.dunkel #zentrieren, #fahrt.dunkel #oben, #fahrt.dunkel #fahrtstatus {
+  background: rgba(238, 243, 244, .95); color: #0f2a30; box-shadow: 0 2px 10px rgba(0,0,0,.6); }
+#fahrt.dunkel #rest { color: #33545b; }
+#fahrt.dunkel #rest .stau { color: #b4531c; }
+#fahrt.dunkel #unten #zurueck, #fahrt.dunkel #kipp.aktiv, #fahrt.dunkel #unten #pinwahl.aktiv { background: #c46a32; color: #fff; }
+#fahrt.dunkel #pinwahl svg circle { fill: #eef3f4; }
+#fahrt.dunkel #kippbahn .spur { background: rgba(238, 243, 244, .6); box-shadow: 0 0 0 1px rgba(0,0,0,.4); }
+
+/* Zentrier-Knopf: beim Erscheinen einmal konzentrische Wellen – „du bist nicht mehr zentriert, hier geht's zurück" */
+#zentrieren::before, #zentrieren::after { content: ''; position: absolute; inset: 0; border-radius: 50%;
+  border: 3px solid #c46a32; opacity: 0; pointer-events: none; animation: zentrierwelle 1.5s ease-out 1; }
+#zentrieren::after { animation-delay: .35s; }
+#zentrieren { overflow: visible; animation: zentrierpuls 1.5s ease-out 1; }
+@keyframes zentrierwelle { 0% { transform: scale(1); opacity: .95; } 100% { transform: scale(3.4); opacity: 0; } }
+@keyframes zentrierpuls { 0% { box-shadow: 0 0 0 0 rgba(196, 106, 50, .9); } 60% { box-shadow: 0 0 0 22px rgba(196, 106, 50, 0); } 100% { box-shadow: 0 2px 8px rgba(0,0,0,.3); } }
+#fahrt.dunkel #unten #pinwahl, #fahrt.dunkel #untenrechts #kipp, #fahrt.dunkel #unten #routeedit { color: #0f2a30; }
+#fahrt.dunkel #unten #pinwahl.aktiv, #fahrt.dunkel #untenrechts #kipp.aktiv { color: #fff; }
+
+/* Abbiegebalken: Inhalt links, rechtsbündig der Mess-Knopf (▶ / ❚❚) */
+#anwinhalt { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; }
+#messknopf { flex: none; width: 48px; height: 48px; padding: 0; border-radius: 50%; background: rgba(0, 0, 0, .25); color: #fff; }
+#messknopf svg { width: 26px; height: 26px; display: block; margin: auto; }
+#messknopf.laeuft { background: #fff; color: #1d6b3a; }
+/* Statistik der echten Fahrzeit: Kasten unter dem Abbiegebalken, nach oben wegwischbar */
+#statistik { position: relative; background: rgba(15, 42, 48, .96); color: #eef3f4;
+             border-radius: 14px; padding: 8px 12px 0; box-shadow: 0 3px 10px rgba(0,0,0,.35); touch-action: none;
+             user-select: none; -webkit-user-select: none; animation: rausfahren .22s cubic-bezier(.2, .8, .2, 1); }
+#statistik .kopf { display: flex; align-items: baseline; gap: 10px; }
+#statzeit { font-size: 24px; font-weight: 800; line-height: 1.1; white-space: nowrap; }
+#statdiff { font-size: 13.5px; color: #d4e2e4; line-height: 1.25; }
+#statzeilen { margin: 6px 0; max-height: 32vh; overflow-y: auto; touch-action: pan-y; }
+#statzeilen .zeile { display: grid; grid-template-columns: 62px 1fr auto; gap: 8px; padding: 5px 2px; font-size: 15px;
+                     border-top: 1px solid rgba(255, 255, 255, .12); }
+#statzeilen .zeile span:nth-child(2) { color: #a9c3c7; }
+#statzeilen .zeile.aktuell span:first-child { color: #ffb27a; font-weight: 800; }
+#statzeilen .leerzeile { font-size: 13.5px; color: #a9c3c7; padding: 4px 2px; }
+#statanwenden { display: block; width: 100%; padding: 10px; border-radius: 12px; background: #c46a32; color: #fff; font-weight: 800; font-size: 16px; }
+#statanwenden:disabled { background: #24525b; color: #7fa0a6; }
+#statzu { display: block; width: 100%; height: 26px; padding: 0; background: none; color: #a9c3c7; }
+#statzu svg, #statauf svg { width: 30px; height: 12px; display: block; margin: auto; }
+#statistik.zu { animation: reinfahren .18s ease-in forwards; }
+@keyframes rausfahren { from { transform: translateY(-26px); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes reinfahren { to { transform: translateY(-26px); opacity: 0; } }
+/* kleine spitze Klammer unten in der Mitte des Abbiegebalkens: zieht die Statistik heraus */
+#statauf { position: absolute; left: 50%; bottom: 0; transform: translateX(-50%); width: 84px; height: 18px; padding: 0;
+           background: none; color: rgba(255, 255, 255, .85); border-radius: 0; }
+#anweisung.mitpfeil { padding-bottom: 14px; touch-action: none; }
+
+/* Dunkle Karte: Himmel über dem Horizont dunkelblau */
+#karte.dunkel { background: #0a1a36; }
+/* „Avoid street“: Sperrzeichen auf der gesperrten Stelle */
+.meidmarke { width: 28px; height: 28px; border-radius: 50%; background: #d42a1e; border: 3px solid #fff; cursor: pointer;
+             box-shadow: 0 2px 6px rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; }
+.meidmarke .zeichen { color: #fff; font: 900 18px/1 system-ui, sans-serif; }
+/* Meldung zur Sperre: rechts neben dem Zeichen */
+.meidmarke .meidtext { position: absolute; left: 30px; top: 50%; transform: translateY(-50%); max-width: 180px; width: max-content;
+             background: #fff; color: #b3261e; border: 2px solid #d42a1e; border-radius: 8px; padding: 2px 7px;
+             font: 700 13px/1.25 system-ui, sans-serif; box-shadow: 0 2px 5px rgba(0,0,0,.3); pointer-events: none; }
+.zielinfo .meid .ausruf { font-style: normal; font-weight: 900; display: inline-block; width: 18px; height: 18px; line-height: 18px;
+             border-radius: 50%; background: #fff; color: #b3261e; text-align: center; margin-right: 3px; }
+.zielinfo .meid { background: #b3261e; }
+.zielinfo .adr { margin-right: 0; }
+
+/* ---------------- Runde 35 */
+/* Eingabekasten mit Knöpfen rechts darin: ✕ (leeren), P (Parkplatz zeigen), + (Punkt auf der Karte wählen) */
+.suchfeldbox { display: flex; align-items: center; gap: 6px; padding: 5px 6px 5px 4px; border-radius: 14px;
+               border: 1px solid #3c6c75; background: #163a41; }
+.suchfeldbox input, .suchfeldbox input[type=search] { flex: 1; min-width: 0; margin: 0; border: 0; background: transparent; padding: 9px 10px;
+               font-size: 18px; outline: none; border-radius: 10px; }
+.suchfeldbox button { flex: none; width: 42px; height: 42px; padding: 0; border-radius: 50%; font-size: 18px; line-height: 1; }
+.suchfeldbox .leeren { background: transparent; color: #a9c3c7; width: 34px; }
+.suchfeldbox .plus { background: #c46a32; color: #fff; font-size: 30px; font-weight: 700; padding-bottom: 3px; }
+.suchfeldbox .plus.aktiv { background: #fff; color: #c46a32; }
+.parkknopf, .parkmarke { background: #1565d8; color: #fff; font-weight: 800; font-family: system-ui, sans-serif; }
+.suchfeldbox .parkknopf { border-radius: 10px; font-size: 24px; }
+.parkmarke { width: 34px; height: 34px; border-radius: 8px; border: 2.5px solid #fff; font-size: 23px; line-height: 29px; text-align: center;
+             box-shadow: 0 2px 6px rgba(0,0,0,.45); cursor: pointer; }
+.trefferliste { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.trefferliste:empty { display: none; }
+.trefferliste .trefferzeile { display: flex; gap: 6px; }
+.trefferliste .hin { flex: 1; min-width: 0; text-align: left; background: #1b434b; padding: 12px 14px; }
+.trefferliste .hin b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trefferliste .fav { flex: none; width: 54px; padding: 0; font-size: 26px; background: #1b434b; color: #f2c14e; }
+.trefferliste small { display: block; color: #a9c3c7; }
+.trefferliste .leer { margin: 4px 6px; }
+/* Home: Routen und Favoriten als eine Liste von Knöpfen, am Symbol zu unterscheiden */
+.kachel .symbol { flex: none; width: 26px; height: 26px; display: flex; align-items: center; justify-content: center; margin-right: 2px; }
+.kachel .symbol svg { width: 26px; height: 26px; display: block; }
+.kachel.fav { background: #8a4a26; }
+.kachel.fav .symbol { color: #ffd23f; font-size: 23px; line-height: 1; }
+.kachel .griff { padding: 4px 4px 4px 8px; }
+/* Fahrkarte oben: Suchkasten (nur beim Planen), Abbiegebalken, Statistik – untereinander */
+#kopf { position: absolute; left: 10px; right: 10px; top: 10px; z-index: 1000; display: flex; flex-direction: column; gap: 6px;
+        pointer-events: none; }
+#kopf > * { pointer-events: auto; }
+#kartensuche { background: rgba(15, 42, 48, .96); border-radius: 16px; padding: 6px; box-shadow: 0 3px 10px rgba(0,0,0,.35);
+               display: flex; flex-direction: column; gap: 5px; }
+#kartensuche[hidden] { display: none; }
+#kartensuche .trefferliste { margin-top: 0; max-height: 42vh; overflow-y: auto; }
+#khinweis { font-size: 12.5px; color: #a9c3c7; padding: 0 8px 1px; }
+#khinweis:empty { display: none; }
+#routenname input { font-size: 16.5px; }
+#routenname button { width: 40px; height: 40px; font-size: 21px; font-weight: 800; color: #fff; }
+#nameok { background: #4a6268; }
+#nameok.bereit { background: #1f9d4c; }
+#nameweg { background: #c0392b; }
+/* Start einer geplanten Route */
+.zielinfo .start { background: #1f8a45; }
+.zielinfo .park { background: #1565d8; }
+.zielinfo .fav { background: #24525b; }
+.zielinfo .fav i { color: #ffd23f; font-style: normal; }
+#favsuche { padding: 14px 16px; border-radius: 14px; }
+
+/* ---------------- Runde 36: Punkte der Route auf der Karte, mit dem Finger ziehbar */
+.ankerpunkt, .buchstabe, .favmarke, .parkmarke { touch-action: none; cursor: grab; }
+.ankerpunkt { width: 34px; height: 34px; display: flex; align-items: center; justify-content: center; }
+.ankerpunkt i { width: 15px; height: 15px; border-radius: 50%; background: #fff; border: 3px solid #1e4fa8; box-shadow: 0 1px 4px rgba(0,0,0,.5); }
+.buchstabe { width: 36px; height: 36px; display: flex; align-items: center; justify-content: center; }
+.buchstabe b { width: 30px; height: 30px; border-radius: 50%; border: 3px solid #fff; color: #fff; font-size: 15px; line-height: 24px;
+               text-align: center; box-shadow: 0 2px 6px rgba(0,0,0,.45); }
+.buchstabe.start b { background: #1f9d4c; }
+.buchstabe.stopp b { background: #2563eb; }
+.buchstabe.ziel b { background: #c0392b; }
+.favmarke { width: 40px; height: 40px; border-radius: 50%; background: #14363d; border: 3px solid #ffd23f; color: #ffd23f; font-size: 24px;
+            line-height: 33px; text-align: center; box-shadow: 0 2px 6px rgba(0,0,0,.45); }
+.zielinfo .vorschau { font-size: 13px; font-weight: 600; color: #ffd9a8; margin: -4px 0 8px; }
+.zielinfo .vorschau:empty { display: none; }
+.zielinfo .stopp { background: #2563eb; }
+.knopfreihe #routeedit.aktiv, #fahrt.dunkel #unten #routeedit.aktiv { background: #c46a32; color: #fff; }
+/* Suchtreffer auf der Karte: Stern ohne eigenen Kasten */
+#ktreffer .fav { background: transparent; width: 44px; }
+/* Nadel zum Auswählen: auffällig */
+.fingernadel { filter: drop-shadow(0 0 3px #fff) drop-shadow(0 2px 4px rgba(0,0,0,.55)); }
+
+/* ---------------- Runde 37 */
+#vor svg { width: 30px; height: 30px; display: block; margin: auto; }
+.knopfreihe #routeedit.fahren, #fahrt.dunkel #unten #routeedit.fahren { background: #1f9d4c; color: #fff; }
+.knopfreihe #routeedit.fahren svg { width: 34px; height: 34px; }
+
+/* ---------------- Runde 43 */
+/* Statusmeldung darf umbrechen statt abgeschnitten zu werden */
+#fahrtstatus { white-space: normal; text-align: center; width: max-content; }
+/* Grünes Auto erscheint: kurz aufpoppen und Kreise aussenden */
+.knopfreihe #routeedit.fahren { position: relative; overflow: visible; animation: autopop .9s cubic-bezier(.2, .8, .3, 1) 1; }
+.knopfreihe #routeedit.fahren::before, .knopfreihe #routeedit.fahren::after { content: ''; position: absolute; inset: 0; border-radius: 50%;
+  border: 3px solid #1f9d4c; opacity: 0; pointer-events: none; animation: zentrierwelle 1.4s ease-out 2; }
+.knopfreihe #routeedit.fahren::after { animation-delay: .35s; }
+@keyframes autopop { 0% { transform: scale(1); } 22% { transform: scale(1.35); } 100% { transform: scale(1); } }
+
+/* ---------------- Runde 45: Einstellungen als Schiebeschalter */
+.schalter { justify-content: space-between; gap: 14px; }
+.schalter input[type=checkbox] { order: 2; flex: none; -webkit-appearance: none; appearance: none; width: 52px; height: 30px; margin: 0;
+  border-radius: 15px; background: #2c4f56; border: 1px solid #3c6c75; position: relative; transition: background .18s; cursor: pointer; }
+.schalter input[type=checkbox]::after { content: ''; position: absolute; left: 3px; top: 3px; width: 22px; height: 22px; border-radius: 50%;
+  background: #a9c3c7; transition: transform .18s, background .18s; }
+.schalter input[type=checkbox]:checked { background: #c46a32; border-color: #c46a32; }
+.schalter input[type=checkbox]:checked::after { transform: translateX(22px); background: #fff; }
+.schalter { margin: 10px 0; }
+
+/* Runde 47: grünes „+“ auf Home, Lupe statt Stift ohne Strecke */
+#suchplus { background: #1f9d4c; }
+.knopfreihe #routeedit.suchen svg { width: 30px; height: 30px; display: block; margin: auto; }
+/* Suchleiste auf der Karte ist wegwischbar: Gesten gehören uns (Trefferliste rollt weiter senkrecht) */
+#kartensuche { touch-action: none; }
+#kartensuche .trefferliste { touch-action: pan-y; }
+
+/* Runde 49: Suche mit drei Reitern (Haus · Uhr · Stern), schlankere Einträge */
+.suchreiter { display: flex; gap: 4px; margin-top: 6px; }
+.suchreiter[hidden] { display: none; }
+.suchreiter button { flex: 1; height: 34px; padding: 0; border-radius: 10px; background: #1b434b; color: #a9c3c7; }
+.suchreiter button svg { width: 20px; height: 20px; display: block; margin: auto; }
+.suchreiter button.an { background: #c46a32; color: #fff; }
+.suchreiter button[data-r="favs"] { color: #f2c14e; }
+.suchreiter button[data-r="favs"].an { color: #fff; }
+#treffer.trefferliste, .trefferliste { gap: 0; margin-top: 4px; border-radius: 10px; overflow: hidden auto; max-height: 50vh; }
+#kartensuche .trefferliste { max-height: 42vh; }
+#treffer.trefferliste .trefferzeile, .trefferliste .trefferzeile { gap: 0; background: #1b434b; border-bottom: 1px solid rgba(255,255,255,.07); }
+#treffer.trefferliste .hin, .trefferliste .hin { background: transparent; padding: 6px 10px; border-radius: 0; }
+#treffer.trefferliste .hin b, .trefferliste .hin b { font-size: 15px; line-height: 1.25; }
+#treffer.trefferliste small, .trefferliste small { font-size: 12px; line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#treffer.trefferliste small:empty, .trefferliste small:empty { display: none; }
+#treffer.trefferliste .fav, .trefferliste .fav { width: 40px; font-size: 20px; background: transparent; border-radius: 0; }
+.trefferliste .leer { margin: 0; padding: 8px 10px; background: #1b434b; color: #a9c3c7; font-size: 13px; }
+
+/* Runde 50: B orange, Sperrstrecke mit Länge */
+.buchstabe.ziel b { background: #ff8c00; }
+.meidmarke { touch-action: none; }
+.meidmarke .meidlaenge { position: absolute; bottom: 34px; left: 50%; transform: translateX(-50%); background: #111; color: #facc15;
+             border-radius: 8px; padding: 2px 7px; font: 700 14px/1.3 system-ui, sans-serif; white-space: nowrap; pointer-events: none; }
+
+/* ---------------- Runde 56: unten ⌂ Lupe | Infokasten | Neigung ☾ – Tipp auf den Kasten: alle Stopps über die volle Breite */
+#oben { left: 138px; right: 138px; transform: none; width: auto; max-width: none; min-width: 0;
+        transition: left .25s cubic-bezier(.2, .8, .2, 1), right .25s cubic-bezier(.2, .8, .2, 1); }
+#kippbahn { right: 74px; }
+#hell { color: #f2c14e; }
+#fahrt.dunkel #untenrechts #hell { color: #c46a32; }
+#unten, #untenrechts { transition: transform .25s cubic-bezier(.2, .8, .2, 1), opacity .2s; }
+#fahrt.etabreit #unten { transform: translateX(-160px); opacity: 0; pointer-events: none; }
+#fahrt.etabreit #untenrechts { transform: translateX(160px); opacity: 0; pointer-events: none; }
+#fahrt.etabreit #oben { left: 10px; right: 10px; padding: 6px 4px; }
+#etatab, #etamehr { display: none; }
+#fahrt.etabreit #ankunft, #fahrt.etabreit #rest { display: none; }
+#fahrt.etabreit #etatab { display: flex; overflow-x: auto; scrollbar-width: none; overscroll-behavior: contain; touch-action: pan-x; }
+#etatab::-webkit-scrollbar { display: none; }
+#etatab.mehr { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 70px), transparent);
+               mask-image: linear-gradient(to right, #000 calc(100% - 70px), transparent); }
+#fahrt.etabreit #etamehr:not([hidden]) { display: block; position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+               font: 800 30px/1 system-ui, sans-serif; color: #7db8ff; pointer-events: none; }
+#etatab .spalte { flex: 1 0 112px; min-width: 112px; display: flex; flex-direction: column; align-items: center; padding: 0 6px;
+                  color: #7db8ff; border-left: 1px solid rgba(255,255,255,.22); }
+#etatab .spalte.ziel { color: #fff; border-left: 0; }
+#etatab small { max-width: 100%; font-size: 12px; font-weight: 700; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#etatab small i { font-style: normal; display: inline-block; min-width: 16px; height: 16px; line-height: 16px; border-radius: 50%;
+                  background: currentColor; text-align: center; font-size: 11px; }
+#etatab small i { color: #2563eb; background: #7db8ff; }
+#etatab .ziel small i { color: #fff; background: #ff8c00; }
+#etatab b { font-size: 21px; font-weight: 800; line-height: 1.15; }
+#etatab .spalte > span { font-size: 12.5px; line-height: 1.25; white-space: nowrap; }
+#etatab .stau { color: #ffb27a; font-weight: 700; }
+#fahrt.dunkel #etatab .spalte { color: #1d4ed8; border-left-color: rgba(0,0,0,.2); }
+#fahrt.dunkel #etatab .spalte.ziel { color: #0f2a30; }
+#fahrt.dunkel #etatab small i { color: #fff; background: #2563eb; }
+#fahrt.dunkel #etatab .ziel small i { color: #fff; background: #ff8c00; }
+#fahrt.dunkel #etatab .stau { color: #b4531c; }
+#fahrt.dunkel #etamehr { color: #1d4ed8; }
+
+/* ---------------- Runde 54: Namensschilder an den Marken (wie die Avoid-Meldung, in der Farbe der Marke) */
+.buchstabe, .favmarke { position: relative; }
+.markname { position: absolute; left: calc(100% - 2px); top: 50%; transform: translateY(-50%); max-width: 180px; width: max-content;
+            background: #fff; border: 2px solid currentColor; border-radius: 8px; padding: 2px 7px;
+            font: 700 13px/1.25 system-ui, sans-serif; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+            box-shadow: 0 2px 5px rgba(0,0,0,.3); pointer-events: none; }
+.buchstabe.start .markname { color: #1f9d4c; }
+.buchstabe.stopp .markname { color: #2563eb; }
+.buchstabe.ziel .markname { color: #e07800; border-color: #ff8c00; }
+.favmarke .markname { color: #a77c00; border-color: #ffd23f; line-height: 1.25; }
+
+/* Einstellungen: Info-Knopf im Schlüsselfeld, kurze Anleitung darunter */
+.keybox { position: relative; margin-top: -8px; }
+.keybox input { width: 100%; padding-right: 48px; }
+#keyinfo { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); width: 34px; height: 34px; padding: 0;
+           border-radius: 50%; background: #24525b; color: #fff; font: italic 800 18px/34px Georgia, serif; }
+#keyinfo.aktiv { background: #c46a32; }
+#keyhilfe { background: #0f2a30; border-radius: 10px; padding: 10px 12px; font-size: 14px; line-height: 1.4; margin-top: -4px; }
+#keyhilfe[hidden] { display: none; }
+#keyhilfe p { margin: 0 0 4px; }
+#keyhilfe ol { margin: 0 0 8px; padding-left: 20px; }
+#keyhilfe a { display: inline-block; color: #fff; background: #c46a32; border-radius: 10px; padding: 8px 14px; font-weight: 700; text-decoration: none; }
+/* ausgeklappter Infokasten ist höher: Zentrier-Knopf und Meldungen darüber */
+#zentrieren, #fahrtstatus, #warnung { transition: bottom .25s cubic-bezier(.2, .8, .2, 1); }
+#fahrt.etabreit #zentrieren { bottom: 126px; }
+#fahrt.etabreit #fahrtstatus, #fahrt.etabreit #warnung { bottom: 186px; }
+
+/* Runde 57: Tempolimit-Schild im Abbiegebalken */
+#anweisung .tempo { flex: none; width: 44px; height: 44px; border-radius: 50%; background: #fff; color: #111;
+  border: 5px solid #d4202a; box-sizing: border-box; display: flex; align-items: center; justify-content: center;
+  font: 800 17px/1 system-ui, sans-serif; letter-spacing: -0.5px; box-shadow: 0 1px 3px rgba(0,0,0,.35); }
+#anweisung .tempo.zuschnell { background: #d4202a; color: #fff; border-color: #fff; }
+
+/* Runde 57: gemessene Fahrzeiten in Home */
+#messungen { background: #163a41; border-radius: 14px; padding: 12px 14px; }
+#messungen summary { font-weight: 600; }
+#messungen summary span { font-weight: 400; opacity: .7; }
+#messzeilen { margin-top: 10px; max-height: 40vh; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+.messzeile { display: flex; align-items: center; gap: 10px; background: rgba(255,255,255,.06); border-radius: 10px; padding: 7px 8px 7px 12px; }
+.messtext { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.messtext b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.messtext small { opacity: .7; font-size: 12.5px; }
+.messwert { flex: none; font-weight: 700; font-variant-numeric: tabular-nums; }
+.messweg { flex: none; width: 36px; height: 36px; padding: 0; border-radius: 50%; background: transparent; color: #ff8a80; }
+.messweg svg { width: 20px; height: 20px; display: block; margin: auto; }
+
+/* Runde 58: Beschriftungen ausschaltbar */
+body.ohne-namen .markname, body.ohne-namen .meidtext { display: none !important; }

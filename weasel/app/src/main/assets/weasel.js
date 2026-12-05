@@ -1,0 +1,3570 @@
+'use strict';
+/* Weasel – Home und Fahransicht.
+ * Fährt eine im Planer gespeicherte Route. Die Route wird NIE neu geplant:
+ * Grundlage sind immer die gespeicherten Routenpunkte. Aktualisiert werden nur
+ * Verkehr und Ankunftszeit (TomTom, jede Minute, ab der aktuellen Position).
+ * Ausnahme „freie Fahrt“ zu einem einzelnen Ziel (Suche/Favorit): dort wird beim
+ * Verlassen der Route neu berechnet, weil es keine geplante Strecke gibt.
+ * Java (MainActivity) liefert GPS über weaselPosition(), Sprache über Android.sprich(). */
+
+// Im normalen Browser (Test) gibt es keine Java-Brücke: Ersatz mit localStorage/Konsole.
+const B = window.Android || {
+  sprich: t => { console.log('SPEAK: ' + t); (window.gesprochen = window.gesprochen || []).push(t); },
+  speichere: (k, v) => localStorage.setItem('weasel-' + k, v),
+  lade: k => localStorage.getItem('weasel-' + k),
+};
+
+const $ = s => document.querySelector(s);
+const lade = (k, d) => { try { const v = B.lade(k); return v ? JSON.parse(v) : d; } catch { return d; } };
+const speichere = (k, v) => B.speichere(k, JSON.stringify(v));
+const kopie = o => JSON.parse(JSON.stringify(o));
+
+const ETA_INTERVALL_MS = 60000;      // Ankunftszeit/Verkehr neu holen
+const RUECKWEG_INTERVALL_MS = 20000; // Rückweg zur Route neu berechnen
+const VERKEHR_KACHELN_MS = 120000;
+const ABSEITS_M = 45;                // weiter weg = nicht mehr auf der Route
+const ZURUECK_M = 25;                // so nah = wieder auf der Route
+const ANSAGE_FERN_M = 300;
+const ANSAGE_NAH_M = 60;
+const IASI = { lat: 47.1585, lng: 27.6014 };
+
+let einst = Object.assign({ key: '', ton: true, verkehrkarte: true, sprache: 'en', marker: 'dreieck', dunkel: false, nurFahrorte: true, namen: true },
+  lade('einstellungen', {}));
+delete einst.pc; delete einst.kacheln;          // PC-Abgleich und Kachel-Schalter gibt es nicht mehr
+setzeSprache(einst.sprache);
+// Neigung der Fahrkarte (Regler unten links): 29° = flache 2D-Karte; frühere 2D-Einstellung übernehmen
+if (einst.kipp == null) einst.kipp = einst.perspektive === false ? 29 : 60;
+delete einst.neigung; delete einst.perspektive;
+let routen = lade('routen', []);
+let favoriten = lade('favoriten', []);
+let meiden = lade('meiden', []);       // „Avoid street“: gesperrte Straßenstellen { id, name, lat, lng, geaendert }
+let parken = lade('parken', null);     // Parkplatz: { lat, lng, name, zeit } – eine Marke, auf jeder Karte sichtbar
+/** Fahrt vom Home-Screen: kein Planungsmodus, Karte wieder geneigt (3D) wie gewohnt. */
+function fahrModus() {
+  planAn = false;
+  if (!ist3D()) { einst.kipp = Number(einst.kipp3D) || 60; speichere('einstellungen', einst); }
+}
+let planAn = false;                    // Karte im Planungsmodus: Suchkasten („Where to weasel?“) oben auf der Karte
+const uid = () => Math.random().toString(36).slice(2, 10);
+// gemessene Abweichungen: { routeId: { '07:30': [{ s: Sekunden, t: Startzeit, a: gemessener Anteil der Strecke }, …] } }
+// (ältere Einträge sind nur Zahlen = Sekunden)
+let fahrzeiten = lade('fahrzeiten', {});
+const wertS = v => typeof v === 'number' ? v : v.s;
+let F = null;              // laufende Fahrt
+let letztePos = null;      // letzte GPS-Position, auch ohne Fahrt (Start für freie Fahrt, Suche)
+let gpsText = 'Waiting for GPS …';
+let posGemerkt = 0, letzteGpsZeit = 0, posUngefaehr = false;
+// Bis das Handy eine Position liefert: zuletzt gespeicherte Position (für ungefähre Fahrzeiten zu Favoriten)
+{
+  const g = lade('letztePos', null);
+  if (g && g.lat != null) { letztePos = { lat: g.lat, lng: g.lng }; posUngefaehr = true; }
+}
+
+// ------------------------------------------------------------ Hilfen
+
+const dauer = s => {
+  const m = Math.max(0, Math.round(s / 60));
+  return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')}`;
+};
+const uhr = d => d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+const dez = x => SPRACHE === 'en' ? x : x.replace('.', ',');     // Deutsch und Rumänisch: Dezimalkomma
+const km = m => dez((m / 1000).toFixed(1)) + ' km';
+const abstand = m => m >= 1000 ? `${dez((m / 1000).toFixed(1))} km` : `${Math.max(10, Math.round(m / 10) * 10)} m`;
+const abstandGesprochen = m => m >= 1000 ? `${(m / 1000).toFixed(1)} kilometres` : `${Math.max(10, Math.round(m / 50) * 50)} metres`;
+// Für die Ansage Straßennummern wie „/DN28/E583“ weglassen – liest die Sprachausgabe nur holprig vor
+const fuerAnsage = t => t.replace(/\s*\/\s*(DN|DJ|DC|E|A)\s?\d+[A-Z]?/g, '');
+const sprich = t => { if (einst.ton) B.sprich(fuerAnsage(ue(t))); };
+
+function startStatus(text, fehler = false) {
+  const el = $('#startstatus');
+  el.textContent = text;
+  el.className = fehler ? 'fehler' : '';
+}
+let fahrtStatusEn = '';           // zuletzt gezeigte Meldung auf Englisch (angezeigt wird sie übersetzt)
+function fahrtStatus(text) { fahrtStatusEn = text || ''; $('#fahrtstatus').textContent = fahrtStatusEn; }
+
+async function holeJson(url, ms = 10000, koerper = null) {
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), ms);
+  try {
+    const r = await fetch(url, koerper ? { signal: c.signal, method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(koerper) } : { signal: c.signal });
+    if (!r.ok) { const e = new Error('HTTP ' + r.status); e.code = r.status; throw e; }
+    return await r.json();
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('timeout');
+    throw e;
+  } finally { clearTimeout(t); }
+}
+
+// ------------------------------------------------------------ TomTom
+
+/** Route durch die Punkte – oder, mit opt.linie = [[lat, lng], …], GENAU diese Strecke nachrechnen:
+ *  Zeit, Verkehr und Abbiegeanweisungen für die feste Linie, TomTom wählt dabei keine eigenen Straßen. */
+async function tomtom(punkte, mitAnweisungen, opt = {}) {
+  const q = new URLSearchParams({
+    key: einst.key, traffic: opt.verkehr === false ? 'false' : 'true', travelMode: 'car', routeType: 'fastest',
+    routeRepresentation: 'polyline', computeTravelTimeFor: 'all', sectionType: 'traffic',
+  });
+  // mit Anweisungen (also für die Führung) auch die erlaubte Höchstgeschwindigkeit je Abschnitt holen
+  if (mitAnweisungen) { q.set('instructionsType', 'text'); q.set('language', tomtomSprache()); q.append('sectionType', 'speedLimit'); }
+  let orte, koerper = null;
+  if (opt.linie) {
+    const a = opt.linie[0], z = opt.linie[opt.linie.length - 1];
+    orte = `${a[0].toFixed(6)},${a[1].toFixed(6)}:${z[0].toFixed(6)},${z[1].toFixed(6)}`;
+    q.set('minDeviationDistance', '0'); q.set('minDeviationTime', '0'); q.set('maxAlternatives', '0');
+    koerper = { supportingPoints: opt.linie.map(p => ({ latitude: p[0], longitude: p[1] })) };
+  } else orte = punkte.map(p => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`).join(':');
+  const url = `https://api.tomtom.com/routing/1/calculateRoute/${orte}/json?${q}`;
+  const hole = async k => {
+    try { return await holeJson(url, 20000, k); }
+    catch (e) {
+      if (e.code !== 429) throw e;
+      await new Promise(r => setTimeout(r, 1500));   // kurz gedrosselt: einmal nachfassen
+      return holeJson(url, 20000, k);
+    }
+  };
+  // freie Berechnung: gesperrte Strecken („Avoid“) umfahren – im Zweifel mit großem Umweg. Eine feste Linie bleibt.
+  // TomTom nimmt höchstens 10 Rechtecke und verwirft ALLE, sobald Start/Anker/Ziel nur durch eine Sperre erreichbar
+  // sind. Darum: die Sperren der Strecke nach auf die 10 Rechtecke verteilen (lange Sperren gröber); fährt das
+  // Ergebnis durch eine nicht mitgeschickte Sperre, kommt sie nach vorn; hat TomTom verworfen, wird die Sperre rund um
+  // Start/Anker/Ziel ausgespart (60, 150, 300 m) und neu gerechnet.
+  let d;
+  const sperren = opt.linie ? [] : meideReihenfolge(punkte);
+  if (sperren.length) {
+    const vorn = new Set(), RADIEN = [0, 60, 150, 300];
+    let stufe = 0;
+    for (let runde = 0; runde < 8; runde++) {
+      const reihe = [...sperren.filter(m => vorn.has(m)), ...sperren.filter(m => !vorn.has(m))];
+      const { rechtecke, dabei } = sperrPlan(reihe, punkte, RADIEN[stufe]);
+      if (!rechtecke.length) { d = null; break; }
+      try { d = await hole({ avoidAreas: { rectangles: rechtecke.map(alsTomTomRechteck) } }); }
+      catch (e) { if (e.code !== 400) throw e; d = null; }
+      const pts = d ? d.routes[0].legs.flatMap(l => l.points.map(q => [q.latitude, q.longitude])) : [];
+      if (!d || rechtecke.some(r => legSchneidet(pts, r))) {         // TomTom hat die Sperren verworfen
+        if (++stufe >= RADIEN.length) { d = null; break; }
+        continue;
+      }
+      const neu = sperren.filter(m => !dabei.has(m) && !vorn.has(m) && legTrifft(pts, m));
+      if (!neu.length) break;
+      neu.forEach(m => vorn.add(m));
+    }
+    if (!d) d = await hole(null);
+  } else d = await hole(koerper);
+  const r = d.routes[0];
+  const linie = [];
+  r.legs.forEach(l => l.points.forEach(p => linie.push([p.latitude, p.longitude])));
+  return {
+    linie,
+    legs: r.legs.map(l => l.points.map(p => [p.latitude, p.longitude])),
+    zeit: r.summary.travelTimeInSeconds,
+    verz: r.summary.trafficDelayInSeconds || 0,
+    laenge: r.summary.lengthInMeters,
+    stau: (r.sections || []).filter(s => s.sectionType === 'TRAFFIC')
+      .map(s => ({ von: s.startPointIndex, bis: s.endPointIndex, grad: s.magnitudeOfDelay || 0, verz: s.delayInSeconds || 0 })),
+    tempo: (r.sections || []).filter(s => s.sectionType === 'SPEED_LIMIT' && s.maxSpeedLimitInKmh > 0)
+      .map(s => ({ von: s.startPointIndex, bis: s.endPointIndex, kmh: Math.round(s.maxSpeedLimitInKmh) })),
+    anweisungen: ((r.guidance || {}).instructions || [])
+      .map(i => ({ idx: i.pointIndex, text: i.message || '', art: i.maneuver || '',
+        ausfahrt: i.roundaboutExitNumber, winkel: i.turnAngleInDecimalDegrees, strasse: i.street || '' })),
+  };
+}
+
+/** Sperr-Rechtecke für TomTom (höchstens 10): jede Sperre ist eine Strecke entlang der Straße; sie wird in
+ *  schmale Rechtecke zerlegt (achsparallel, wie TomTom sie will), ±12 m um die Strecke. Bevorzugt werden die
+ *  Rechtecke, die der Fahrt am nächsten liegen. */
+const MEIDEN_M = 12;
+function rechteckeVon(m) {
+  const dicht = dichtePunkte(m);
+  const kx = 111320 * Math.cos(dicht[0][0] * Math.PI / 180), ky = 110540;
+  // gierig zusammenfassen, solange das Rechteck schmal bleibt (kürzere Seite höchstens 18 m)
+  const recht = [];
+  let i = 0;
+  while (i < dicht.length) {
+    let la0 = dicht[i][0], la1 = la0, ln0 = dicht[i][1], ln1 = ln0, j = i + 1;
+    for (; j < dicht.length; j++) {
+      const n0 = Math.min(la0, dicht[j][0]), n1 = Math.max(la1, dicht[j][0]), e0 = Math.min(ln0, dicht[j][1]), e1 = Math.max(ln1, dicht[j][1]);
+      if (Math.min((n1 - n0) * ky, (e1 - e0) * kx) > 18) break;
+      la0 = n0; la1 = n1; ln0 = e0; ln1 = e1;
+    }
+    const dlat = MEIDEN_M / ky, dlng = MEIDEN_M / kx;
+    recht.push({ s: la0 - dlat, w: ln0 - dlng, n: la1 + dlat, o: ln1 + dlng });
+    i = j >= dicht.length ? j : j - 1;           // nächstes Rechteck schließt lückenlos an
+    if (j >= dicht.length) break;
+  }
+  return recht;
+}
+/** Sperren nach Abstand zur geplanten Strecke (Geraden zwischen den Punkten), nächste zuerst. */
+function meideReihenfolge(punkte) {
+  if (!meiden.length || !punkte || !punkte.length) return [];
+  const k = Math.cos(punkte[0].lat * Math.PI / 180);
+  const abst = r => {
+    const cx = (r.w + r.o) / 2 * k, cy = (r.s + r.n) / 2;
+    let best = Infinity;
+    for (let i = 0; i < punkte.length; i++) {
+      const a = punkte[i], b = punkte[Math.min(i + 1, punkte.length - 1)];
+      const ax = a.lng * k, ay = a.lat, dx = b.lng * k - ax, dy = b.lat - ay, l2 = dx * dx + dy * dy;
+      const t = l2 ? Math.max(0, Math.min(1, ((cx - ax) * dx + (cy - ay) * dy) / l2)) : 0;
+      best = Math.min(best, Math.hypot(ax + t * dx - cx, ay + t * dy - cy));
+    }
+    return best;
+  };
+  return meiden.map(m => ({ m, d: Math.min(...rechteckeVon(m).map(abst)) })).sort((a, b) => a.d - b.d).map(x => x.m);
+}
+/** Dichte Punkte (alle ~8 m) entlang einer Sperre. */
+function dichtePunkte(m) {
+  const pts = m.strecke && m.strecke.length >= 2 ? m.strecke : [[m.lat, m.lng]];
+  const kx = 111320 * Math.cos(pts[0][0] * Math.PI / 180), ky = 110540;
+  const dicht = [pts[0]];
+  for (let i = 1; i < pts.length; i++) {
+    const [a, b] = [pts[i - 1], pts[i]], d = Math.hypot((b[1] - a[1]) * kx, (b[0] - a[0]) * ky), n = Math.max(1, Math.ceil(d / 8));
+    for (let t = 1; t <= n; t++) dicht.push([a[0] + (b[0] - a[0]) * t / n, a[1] + (b[1] - a[1]) * t / n]);
+  }
+  return dicht;
+}
+/** Rechtecke für TomTom: die Sperren (in dieser Reihenfolge) teilen sich 10 Rechtecke. Rund um die Anfragepunkte
+ *  bleibt ein Stück frei (rad m, mindestens so viel, dass kein Punkt in einem Rechteck liegt). Jedes Stück bekommt
+ *  erst ein Rechteck, die übrigen gehen an die Stücke mit den längsten Teilen; ein Teil ist das Rechteck um seine
+ *  Punkte (±12 m). */
+function sperrPlan(reihe, punkte, rad) {
+  const ky = 110540;
+  const stuecke = [];                               // { m, pts }
+  for (const m of reihe) {
+    const kx = 111320 * Math.cos(m.lat * Math.PI / 180);
+    const frei = q => punkte.every(p => Math.hypot((q[1] - p.lng) * kx, (q[0] - p.lat) * ky) > rad + MEIDEN_M * 1.5 + 2);
+    let lauf = [];
+    for (const q of dichtePunkte(m)) {
+      if (frei(q)) lauf.push(q);
+      else { if (lauf.length) stuecke.push({ m, pts: lauf }); lauf = []; }
+    }
+    if (lauf.length) stuecke.push({ m, pts: lauf });
+    if (stuecke.length >= 10) break;
+  }
+  const teil = stuecke.slice(0, 10).map(s => ({ ...s, k: 1, max: Math.max(1, Math.ceil(s.pts.length / 3)) }));
+  let rest = 10 - teil.length;
+  while (rest > 0) {
+    let w = null;
+    for (const t of teil) if (t.k < t.max && (!w || t.pts.length / t.k > w.pts.length / w.k)) w = t;
+    if (!w) break;
+    w.k++; rest--;
+  }
+  const rechtecke = [];
+  for (const t of teil) {
+    const kx = 111320 * Math.cos(t.pts[0][0] * Math.PI / 180), dlat = MEIDEN_M / ky, dlng = MEIDEN_M / kx;
+    for (let i = 0; i < t.k; i++) {
+      const a = Math.floor(i * (t.pts.length - 1) / t.k), b = Math.ceil((i + 1) * (t.pts.length - 1) / t.k);
+      const z = t.pts.slice(a, b + 1);
+      const la = z.map(q => q[0]), ln = z.map(q => q[1]);
+      rechtecke.push({ s: Math.min(...la) - dlat, n: Math.max(...la) + dlat, w: Math.min(...ln) - dlng, o: Math.max(...ln) + dlng });
+    }
+  }
+  return { rechtecke, dabei: new Set(teil.map(t => t.m)) };
+}
+/** Abstand eines Punkts zum Rechteck in Metern (0 = drin). */
+function rechteckAbstandM(r, q) {
+  const dy = Math.max(r.s - q.lat, 0, q.lat - r.n) * 110540;
+  const dx = Math.max(r.w - q.lng, 0, q.lng - r.o) * 111320 * Math.cos(q.lat * Math.PI / 180);
+  return Math.hypot(dx, dy);
+}
+const alsTomTomRechteck = r => ({ southWestCorner: { latitude: +r.s.toFixed(6), longitude: +r.w.toFixed(6) },
+  northEastCorner: { latitude: +r.n.toFixed(6), longitude: +r.o.toFixed(6) } });
+
+async function sucheOrte(text) {
+  const p = letztePos || IASI;
+  const q = new URLSearchParams({ key: einst.key, limit: 6, language: tomtomSprache(), lat: p.lat, lon: p.lng });
+  const d = await holeJson(`https://api.tomtom.com/search/2/search/${encodeURIComponent(text)}.json?${q}`);
+  return (d.results || []).map(r => {
+    const adr = (r.address || {}).freeformAddress || '';
+    const name = (r.poi || {}).name;
+    return { name: name || adr, adresse: name ? adr : '', lat: r.position.lat, lng: r.position.lon };
+  });
+}
+
+// ------------------------------------------------------------ Geometrie (lokal in Metern)
+
+let breite0 = 47;
+function xy(lat, lng) { return [lng * 111320 * Math.cos(breite0 * Math.PI / 180), lat * 110540]; }
+
+/** Nächster Punkt auf der Linie zwischen Segment von..bis. */
+function naechster(x, y, pts, von, bis) {
+  let best = { dist: Infinity, i: von, t: 0 };
+  for (let i = von; i < bis; i++) {
+    const [ax, ay] = pts[i], [bx, by] = pts[i + 1];
+    const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+    let t = l2 ? ((x - ax) * dx + (y - ay) * dy) / l2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    const d = Math.hypot(x - (ax + t * dx), y - (ay + t * dy));
+    if (d < best.dist) best = { dist: d, i, t };
+  }
+  return best;
+}
+const versatzIn = (G, n) => G.kum[n.i] + n.t * (G.kum[n.i + 1] - G.kum[n.i]);
+const versatz = n => versatzIn(F, n);
+
+/** Führung aus einer TomTom-Route: Linie, Meter entlang der Linie, Abbiege-Anweisungen. */
+function baueFuehrung(e) {
+  const G = { linie: e.linie, xy: e.linie.map(p => xy(p[0], p[1])), kum: [0],
+              idx: 0, fortschritt: 0, angesagt: new Set(), abseitsZaehler: 0 };
+  for (let i = 1; i < G.xy.length; i++) {
+    G.kum.push(G.kum[i - 1] + Math.hypot(G.xy[i][0] - G.xy[i - 1][0], G.xy[i][1] - G.xy[i - 1][1]));
+  }
+  G.gesamt = G.kum[G.kum.length - 1];
+  // dieselbe Länge in Karten-Einheiten (Mercator): so misst MapLibre den Fortschritt entlang der Linie
+  const mx = p => [p[1] * Math.PI / 180, Math.log(Math.tan(Math.PI / 4 + p[0] * Math.PI / 360))];
+  G.kumM = [0];
+  for (let i = 1; i < e.linie.length; i++) {
+    const a = mx(e.linie[i - 1]), b = mx(e.linie[i]);
+    G.kumM.push(G.kumM[i - 1] + Math.hypot(b[0] - a[0], b[1] - a[1]));
+  }
+  // ohne Start, Wegpunkt-Meldungen und Ziel – das Ziel sagen wir selbst an
+  G.anw = e.anweisungen
+    .filter((a, i) => i > 0 && a.idx != null && !/^(WAYPOINT|ARRIVE|DEPART)/.test(a.art) && a.text)
+    .map(a => ({ ...a, off: G.kum[Math.min(a.idx, G.kum.length - 1)] }));
+  // Höchstgeschwindigkeit je Abschnitt, in Metern entlang der Linie
+  const k = i => G.kum[Math.min(i, G.kum.length - 1)];
+  G.tempo = (e.tempo || []).map(t => ({ von: k(t.von), bis: k(t.bis), kmh: t.kmh })).filter(t => t.bis > t.von);
+  return G;
+}
+
+// ------------------------------------------------------------ Seiten: Home links, Karte rechts
+
+let ansicht = 'home';
+const SCHIEBEN_MS = 300;
+
+function zeigeStart() {
+  ansicht = 'home';
+  beendeWahl(false);
+  beendeFavEdit();                  // Nadel und Options-Kasten gehören zur Karte, nicht auf den Home-Screen
+  document.body.classList.remove('zeigt-fahrt');
+  $('#parkhome').hidden = !parken;
+  zeigeKacheln();
+  zeigeMessungen();
+  if (!einst.key) $('#einstellungen').open = true;
+  $('#key').value = einst.key;
+  $('#ton').checked = einst.ton;
+  $('#verkehrkarte').checked = einst.verkehrkarte;
+  $('#nurfahrorte').checked = einst.nurFahrorte;
+  $('#namen').checked = einst.namen !== false;
+  $('#marker').value = einst.marker;
+  $('#sprache').value = einst.sprache || 'en';
+  berechneVorab();
+}
+
+function zeigeFahrt() {
+  ansicht = 'fahrt';
+  document.body.classList.add('zeigt-fahrt');
+  setTimeout(() => {
+    if (!karte) return;
+    karte.resize();
+    folgeKamera(true);
+  }, SCHIEBEN_MS + 20);
+}
+
+// Neustart der App: keine Route mehr im Speicher – das Kartensymbol öffnet dann eine leere Karte
+speichere('aktiveFahrt', null); speichere('messung', null);
+
+// ------------------------------------------------------------ Home: Kacheln
+
+// Vorab berechnete aktuelle Fahrzeiten: 'r:<id>' / 'f:<id>' -> { zeit, laenge, stand }
+const vorab = {};
+let vorabLaeuft = false, vorabStand = 0, vorabNochmal = false;
+const VORAB_MS = 120000;
+
+const fahrzeit = s => {
+  const m = Math.round(s / 60);
+  return m < 60 ? `${m} min` : `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')} h`;
+};
+const kmKurz = m => m >= 10000 ? `${Math.round(m / 1000)} km` : `${dez((m / 1000).toFixed(1))} km`;
+
+function kachelInfo(schluessel, ersatz) {
+  const v = vorab[schluessel];
+  // Routen: gemessene mittlere Abweichung für die jetzige halbe Stunde einrechnen
+  const kz = schluessel.startsWith('r:') ? korrektur(schluessel.slice(2)) : 0;
+  return v ? `${v.ungefaehr ? '≈ ' : ''}${fahrzeit(Math.max(60, v.zeit + kz))} · ${kmKurz(v.laenge)}` : ersatz;
+}
+function setzeKachelInfo(schluessel, text) {
+  const el = document.querySelector(`[data-schluessel="${CSS.escape(schluessel)}"] small`);
+  if (el) el.textContent = text;
+}
+
+/** Aktuelle Fahrzeit für alle Routen (wie geplant) und Favoriten (ab hier) – nacheinander, schonend. */
+async function berechneVorab(erzwingen = false) {
+  if (vorabLaeuft) { if (erzwingen) vorabNochmal = true; return; }   // läuft schon: danach nochmal
+  if (!einst.key || ansicht !== 'home') return;
+  if (!erzwingen && Date.now() - vorabStand < VORAB_MS) return;
+  vorabLaeuft = true;
+  vorabStand = Date.now();
+  const auftraege = [
+    ...routen.map(r => ({ k: 'r:' + r.id, punkte: r.punkte, linie: linieGueltig(r) ? r.linie.flat() : null })),
+    ...(letztePos ? favoriten.map(f => ({ k: 'f:' + f.id, punkte: [letztePos, f] })) : []),
+  ];
+  for (const a of auftraege) {
+    if (ansicht !== 'home') break;
+    try {
+      const e = await tomtom(a.punkte, false, a.linie ? { linie: a.linie } : {});
+      vorab[a.k] = { zeit: e.zeit, laenge: e.laenge, ungefaehr: a.k.startsWith('f:') && posUngefaehr };
+      setzeKachelInfo(a.k, kachelInfo(a.k, ''));
+    } catch { /* Kachel behält bisherige Info */ }
+    await new Promise(r => setTimeout(r, 350));
+  }
+  vorabLaeuft = false;
+  if (vorabNochmal) { vorabNochmal = false; berechneVorab(true); }
+}
+setInterval(() => { if (!document.hidden) berechneVorab(); }, 30000);
+
+// Home: Routen und Favoriten in EINER Liste, frei mischbar. Die Reihenfolge steht als Schlüssel-Liste
+// ('r:<id>' / 'f:<id>') im Speicher; Neues kommt nach oben.
+function homeFolge() {
+  const alle = new Map([...routen.map(r => ['r:' + r.id, r]), ...favoriten.map(f => ['f:' + f.id, f])]);
+  let gemerkt = lade('reihenfolge', null);
+  if (!gemerkt) { gemerkt = [...alle.keys()]; speichere('reihenfolge', gemerkt); }   // erster Lauf: Reihenfolge wie bisher
+  const folge = gemerkt.filter(k => alle.has(k));
+  let neu = false;
+  for (const k of alle.keys()) if (!folge.includes(k)) { folge.unshift(k); neu = true; }   // Neues kommt nach oben
+  if (neu) speichere('reihenfolge', folge);                                                // … und bleibt dort stehen
+  return folge.map(k => ({ k, o: alle.get(k) }));
+}
+function zeigeKacheln() {
+  const liste = $('#routenliste');
+  liste.innerHTML = '';
+  $('#favliste').innerHTML = !favoriten.length && !routen.length
+    ? '<p class="leer">No routes or favorites yet – tap + to pick places on the map.</p>' : '';
+  const folge = homeFolge();
+  folge.forEach(({ k, o }) => {
+    let d;
+    if (k[0] === 'r') {
+      const r = o;
+      d = baueKachel(k, r.name, kachelInfo(k, r.laenge_m ? `… · ${kmKurz(r.laenge_m)}` : '…'), 'route');
+      kachelGesten(d, {
+        tippen: () => { fahrModus(); starteFahrt(r); },
+        halten: () => zeigeMenue(r.name, {
+          google: () => oeffneLink(googleRoute(r.punkte), r.punkte.length - 2),
+          teilen: () => teile(`${r.name}: ${googleRoute(r.punkte)}`),
+          bearbeiten: () => bearbeiteRoute(r),
+          umbenennen: () => benenneUm(r, 'routen'),
+          loeschen: () => loesche(routen, r, 'routen', `Delete route "${r.name}"?`, zeigeKacheln),
+        }),
+      });
+    } else {
+      const f = o;
+      d = baueKachel(k, f.name, kachelInfo(k, letztePos ? '…' : 'no GPS yet'), 'fav');
+      kachelGesten(d, {
+        tippen: () => { fahrModus(); fahreZu(f); },
+        halten: () => zeigeMenue(f.name, {
+          google: () => oeffneLink(googleZiel(f), 0),
+          teilen: () => teile(`${f.name}: ${googleOrt(f)}`),
+          bearbeiten: () => bearbeiteFavorit(f),
+          umbenennen: () => benenneUm(f, 'favoriten'),
+          loeschen: () => loesche(favoriten, f, 'favoriten', `Delete favorite "${f.name}"?`, zeigeKacheln),
+        }),
+      });
+    }
+    d.querySelector('.griff').addEventListener('pointerdown', e => sortiere(e, d, liste, (start, ziel) => {
+      const keys = folge.map(x => x.k);
+      keys.splice(ziel, 0, keys.splice(start, 1)[0]);
+      speichere('reihenfolge', keys);
+    }, zeigeKacheln));
+    liste.appendChild(d);
+  });
+}
+/** Route oder Favorit direkt auf dem Home-Screen umbenennen (lang drücken → Rename). */
+function benenneUm(eintrag, speicherName) {
+  const name = (prompt(speicherName === 'routen' ? 'Route name:' : 'Favorite name:', eintrag.name) || '').trim();
+  if (!name || name === eintrag.name) return;
+  if (speicherName === 'routen' && routen.some(x => x !== eintrag && x.name === name)) { alert(`A route named "${name}" already exists`); return; }
+  eintrag.name = name;
+  eintrag.geaendert = new Date().toISOString();
+  speichere(speicherName, speicherName === 'routen' ? routen : favoriten);
+  // läuft genau diese Route gerade: Name in der Fahrt mitziehen
+  if (speicherName === 'routen' && F && F.route.id === eintrag.id) { F.route.name = name; namefeldFuer = null; zeigePlan(); merkeAktiveFahrt(F.route, F.geaendert); }
+  zeigeKacheln();
+}
+const zeigeRouten = zeigeKacheln, zeigeFavoriten = zeigeKacheln;
+
+// Route: grüne Abzweigung (Y), weiß unterlegt; Favorit: gelber Stern
+const SYMBOL = {
+  route: '<svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke-linecap="round" stroke-linejoin="round">' +
+    '<path d="M12 21 V13 L5.5 4.5 M12 13 L18.5 4.5" stroke="#fff" stroke-width="6.4"/>' +
+    '<path d="M12 21 V13 L5.5 4.5 M12 13 L18.5 4.5" stroke="#12a84a" stroke-width="3.4"/></g></svg>',
+  fav: '★',
+};
+function baueKachel(schluessel, name, info, art) {
+  const d = document.createElement('div');
+  d.className = 'kachel ' + art;
+  d.dataset.schluessel = schluessel;
+  d.innerHTML = `<span class="griff">≡</span><span class="symbol">${SYMBOL[art]}</span><span class="name" translate="no"><b></b><small></small></span>`;
+  d.querySelector('b').textContent = name;
+  d.querySelector('small').textContent = info;
+  return d;
+}
+
+/** Kachel antippen = losfahren, lang drücken = löschen anbieten. Scrollen bricht ab. */
+function kachelGesten(el, { tippen, halten }) {
+  el.addEventListener('contextmenu', e => e.preventDefault());
+  el.addEventListener('pointerdown', e => {
+    if (e.button !== 0 || e.target.closest('.griff')) return;
+    const sx = e.clientX, sy = e.clientY, id = e.pointerId;
+    let erledigt = false;
+    el.classList.add('halten');
+    const timer = setTimeout(() => {
+      erledigt = true;
+      aufraeumen();
+      if (window.Android && Android.vibriere) Android.vibriere(40);
+      halten();
+    }, 700);
+    const bewege = ev => {
+      if (ev.pointerId === id && Math.hypot(ev.clientX - sx, ev.clientY - sy) > 10) { erledigt = true; aufraeumen(); }
+    };
+    const ende = ev => {
+      if (ev.pointerId !== id) return;
+      aufraeumen();
+      if (!erledigt && ev.type === 'pointerup') tippen();
+    };
+    function aufraeumen() {
+      clearTimeout(timer);
+      el.classList.remove('halten');
+      document.removeEventListener('pointermove', bewege);
+      document.removeEventListener('pointerup', ende);
+      document.removeEventListener('pointercancel', ende);
+    }
+    document.addEventListener('pointermove', bewege);
+    document.addEventListener('pointerup', ende);
+    document.addEventListener('pointercancel', ende);
+  });
+}
+
+// ------------------------------------------------------------ Menü: Google Maps, Teilen, Bearbeiten, Löschen
+
+const gk = p => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`;
+const MAX_GOOGLE = 9;
+function googleRoute(punkte) {
+  const q = new URLSearchParams({ api: '1', origin: gk(punkte[0]), destination: gk(punkte[punkte.length - 1]), travelmode: 'driving' });
+  const mitte = punkte.slice(1, -1);
+  if (mitte.length) q.set('waypoints', mitte.map(gk).join('|'));
+  return 'https://www.google.com/maps/dir/?' + q;
+}
+const googleZiel = f => `https://www.google.com/maps/dir/?api=1&destination=${gk(f)}&travelmode=driving`;
+const googleOrt = f => `https://www.google.com/maps/search/?api=1&query=${gk(f)}`;
+
+function oeffneLink(url, zwischenpunkte) {
+  if (zwischenpunkte > MAX_GOOGLE) {
+    startStatus(`This route has ${zwischenpunkte} via points – Google Maps accepts at most ${MAX_GOOGLE}.`, true);
+  }
+  location.href = url;   // Java öffnet Google Maps
+}
+function teile(text) {
+  if (window.Android && Android.teile) Android.teile(text);
+  else if (navigator.share) navigator.share({ text }).catch(() => {});
+  else prompt('Copy link:', text);
+}
+
+let menueAktionen = {}, menueOffen = 0, menueZu = null;
+const MENUE_STANDARD = $('#menue .blatt').innerHTML;
+/** Blatt von unten mit Knöpfen. knoepfe = [[aktion, Text, Klasse?, Erklärung?], …]; ohne → Kachel-Menü. */
+function zeigeMenue(titel, aktionen, knoepfe = null, nachZu = null) {
+  const blatt = $('#menue .blatt');
+  blatt.innerHTML = MENUE_STANDARD;
+  if (knoepfe) {
+    blatt.querySelectorAll('button').forEach(b => b.remove());
+    for (const [aktion, text, klasse, erklaerung] of knoepfe) {
+      const b = document.createElement('button');
+      b.dataset.aktion = aktion;
+      if (klasse) b.className = klasse;
+      b.textContent = text;
+      if (erklaerung) { const s = document.createElement('small'); s.textContent = erklaerung; b.append(s); }
+      blatt.append(b);
+    }
+  }
+  menueAktionen = aktionen;
+  menueZu = nachZu;
+  menueOffen = Date.now();
+  $('#menuetitel').textContent = titel;
+  $('#menue').hidden = false;
+}
+function schliesseMenue(aktion) {
+  $('#menue').hidden = true;
+  const fn = aktion && menueAktionen[aktion];
+  const zu = menueZu;
+  menueZu = null;
+  setTimeout(() => { if (zu) zu(aktion || null); if (fn) fn(); }, 50);
+}
+$('#menue').addEventListener('click', e => {
+  if (Date.now() - menueOffen < 450) return;   // Klick vom Loslassen nach dem langen Druck
+  const b = e.target.closest('button');
+  if (!b && e.target.id !== 'menue') return;      // Klick ins Blatt, aber nicht auf einen Knopf
+  schliesseMenue(b && b.dataset.aktion);
+});
+/** Auswahl als Promise: liefert die Aktion des gewählten Knopfs oder null (Abbrechen, daneben, Zurück-Taste). */
+const waehle = (titel, knoepfe) => new Promise(fertig => zeigeMenue(titel, {}, knoepfe, fertig));
+
+function loesche(liste, eintrag, speicherName, frage, neuZeichnen) {
+  if (!confirm(frage)) return;
+  liste.splice(liste.indexOf(eintrag), 1);
+  speichere(speicherName, liste);
+  neuZeichnen();
+}
+
+/** Kachel am Griff ziehen: sie gleitet mit dem Finger, die anderen weichen live aus. */
+function sortiere(ev, el, liste, umsetzen, neuZeichnen) {
+  ev.preventDefault();
+  const kacheln = [...liste.querySelectorAll('.kachel')];
+  const start = kacheln.indexOf(el);
+  if (start < 0 || kacheln.length < 2) return;
+  const r0 = kacheln[0].getBoundingClientRect(), r1 = kacheln[1].getBoundingClientRect();
+  const schritt = r1.top - r0.top;
+  const scroller = $('#start');
+  const id = ev.pointerId, sy = ev.clientY, scroll0 = scroller.scrollTop;
+  let ziel = start, rollen = 0, letzteY = sy;
+  el.classList.add('gezogen');
+  kacheln.forEach(k => { if (k !== el) k.style.transition = 'transform .2s ease'; });
+
+  const anordnen = () => {
+    const dy = letzteY - sy + (scroller.scrollTop - scroll0);
+    el.style.transform = `translateY(${dy}px) scale(1.03)`;
+    ziel = Math.max(0, Math.min(kacheln.length - 1, start + Math.round(dy / schritt)));
+    kacheln.forEach((k, i) => {
+      if (k === el) return;
+      let v = 0;
+      if (start < ziel && i > start && i <= ziel) v = -schritt;
+      if (start > ziel && i < start && i >= ziel) v = schritt;
+      k.style.transform = v ? `translateY(${v}px)` : '';
+    });
+  };
+  const rollTimer = setInterval(() => { if (rollen) { scroller.scrollBy(0, rollen); anordnen(); } }, 30);
+  const bewege = e => {
+    if (e.pointerId !== id) return;
+    letzteY = e.clientY;
+    rollen = e.clientY < 70 ? -12 : e.clientY > innerHeight - 70 ? 12 : 0;
+    anordnen();
+  };
+  const ende = e => {
+    if (e.pointerId !== id) return;
+    clearInterval(rollTimer);
+    document.removeEventListener('pointermove', bewege);
+    document.removeEventListener('pointerup', ende);
+    document.removeEventListener('pointercancel', ende);
+    // gezogene Kachel gleitet auf ihren neuen Platz, dann neu aufbauen
+    el.style.transition = 'transform .15s ease';
+    el.classList.remove('gezogen');
+    el.style.transform = `translateY(${(ziel - start) * schritt}px)`;
+    setTimeout(() => {
+      if (ziel !== start && e.type === 'pointerup') {
+        umsetzen(start, ziel);
+      }
+      neuZeichnen();
+    }, 160);
+  };
+  document.addEventListener('pointermove', bewege);
+  document.addEventListener('pointerup', ende);
+  document.addEventListener('pointercancel', ende);
+}
+
+// ------------------------------------------------------------ Favorit bearbeiten (eigene Seite)
+
+
+/** Favorit auf der Vollbildkarte bearbeiten: Stern ziehen (oder Nadel → „Move here“), Name im Namensfeld, ✓ speichert. */
+let favEdit = null, favEditMarke = null;
+function bearbeiteFavorit(f) {
+  if (!einst.key) { startStatus('Enter the TomTom key in Settings first.', true); return; }
+  planAn = true;
+  oeffneKarte();
+  favEdit = { f, lat: f.lat, lng: f.lng };
+  namefeldFuer = null;
+  zeigeFavMarke();
+  zeigePlan();
+  zeigeStelle(f, 16.5);
+}
+function zeigeFavMarke() {
+  favEditMarke?.remove();
+  favEditMarke = null;
+  if (!favEdit || !karte) return;
+  const el = document.createElement('div');
+  el.className = 'favmarke';
+  el.textContent = '★';
+  haengeNamenAn(el, favEdit.f.name);
+  el.addEventListener('pointerdown', ev => starteZug(ev, { art: 'fav' }));
+  el.addEventListener('click', ev => ev.stopPropagation());
+  favEditMarke = new maplibregl.Marker({ element: el }).setLngLat([favEdit.lng, favEdit.lat]).addTo(karte);
+}
+/** Namensschild rechts neben einer Marke (weiß, Rahmen und Schrift in der Farbe der Marke) – nur bei echtem Namen. */
+function haengeNamenAn(el, name) {
+  name = (name || '').trim();
+  if (!name || /^Map point -?\d/.test(name) || name === 'Dropped pin') return;
+  const t = document.createElement('span');
+  t.className = 'markname';
+  t.translate = false;
+  t.textContent = name.length > 40 ? name.slice(0, 38) + '…' : name;
+  el.appendChild(t);
+}
+function beendeFavEdit() { favEdit = null; favEditMarke?.remove(); favEditMarke = null; }
+/** Gespeicherte Route auf der Karte bearbeiten (Home → Edit): Route zeigen, Namensfeld offen. */
+function bearbeiteRoute(r) {
+  if (!einst.key) { startStatus('Enter the TomTom key in Settings first.', true); return; }
+  planAn = true;
+  starteFahrt(r);
+  F.folgen = false;
+  $('#zentrieren').hidden = false;
+}
+
+// Zuletzt gewählte Ziele (höchstens 100, neuestes zuerst; dieselbe Stelle rückt nach vorn statt doppelt)
+let verlauf = lade('verlauf', []);
+const VERLAUF_MAX = 100;
+function merkeZiel(o) {
+  if (!o || o.lat == null) return;
+  const nah = x => Math.abs(x.lat - o.lat) < 3e-4 && Math.abs(x.lng - o.lng) < 4e-4;     // ~30 m
+  const alt = verlauf.find(nah);
+  verlauf = [{ name: o.name || (alt && alt.name) || 'Dropped pin', adresse: o.adresse || (alt && alt.adresse) || '',
+    lat: o.lat, lng: o.lng, zeit: Date.now() }, ...verlauf.filter(x => !nah(x))].slice(0, VERLAUF_MAX);
+  speichere('verlauf', verlauf);
+}
+
+// Suche („Where to weasel?“) – auf dem Home-Screen (Treffer = hinfahren) und, beim Planen, oben auf der Karte
+// (Treffer = Karte dorthin, Options-Kasten klappt auf). Drei Reiter: Haus = Adresssuche, Uhr = letzte Ziele,
+// Stern = Favoriten. Der Text im Feld sucht im Haus-Reiter bei TomTom, in den anderen filtert er die Liste.
+const REITER = [
+  ['suche', 'Search', '<svg viewBox="0 0 24 24"><path d="M3.5 11 L12 4 L20.5 11 M6 9.5 V20 H10 V14.5 H14 V20 H18 V9.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/></svg>'],
+  ['verlauf', 'Recent', '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M12 7 V12 L15.5 14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>'],
+  ['favs', 'Favorites', '<svg viewBox="0 0 24 24"><path d="M12 3.5 L14.6 9 L20.5 9.6 L16 13.6 L17.3 19.5 L12 16.5 L6.7 19.5 L8 13.6 L3.5 9.6 L9.4 9 Z" fill="currentColor"/></svg>'],
+];
+function richteSucheEin({ feld, leeren, liste, wahl, meldung }) {
+  let timer = null, nr = 0, reiter = 'suche', offen = false, treffer = null, trefferText = '';
+  const huelle = feld.closest('.suche, #kartensuche');
+  const leiste = document.createElement('div');
+  leiste.className = 'suchreiter';
+  leiste.hidden = true;
+  leiste.innerHTML = REITER.map(([k, t, svg]) => `<button data-r="${k}" title="${t}">${svg}</button>`).join('');
+  liste.before(leiste);
+  // Reiter antippen: Feld behält den Fokus (Tastatur bleibt), Liste wechselt
+  leiste.querySelectorAll('button').forEach(k => {
+    k.addEventListener('pointerdown', e => e.preventDefault());
+    k.onclick = () => { reiter = k.dataset.r; zeige(); };
+  });
+  const schliesse = () => { offen = false; leiste.hidden = true; liste.innerHTML = ''; };
+  const leere = () => { feld.value = ''; leeren.hidden = true; feld.blur(); nr++; treffer = null; schliesse(); };
+  leeren.onclick = leere;
+  const istFav = o => favoriten.some(f => Math.abs(f.lat - o.lat) < 1e-5 && Math.abs(f.lng - o.lng) < 1e-5);
+  const zeile = (o, mitStern = true) => {
+    // Zeile antippen = wählen; Stern leer = als Favorit speichern, Stern voll = ist schon einer
+    const z = document.createElement('div');
+    z.className = 'trefferzeile';
+    z.innerHTML = '<button class="hin" translate="no"><b></b><small></small></button>' + (mitStern ? '<button class="fav" title="Save as favorite">☆</button>' : '');
+    z.querySelector('b').textContent = o.name;
+    z.querySelector('small').textContent = o.adresse || '';
+    z.querySelector('.hin').onclick = () => { const w = { ...o }; leere(); wahl(w); };
+    const stern = z.querySelector('.fav');
+    if (stern) {
+      if (istFav(o)) { stern.textContent = '★'; stern.classList.add('an'); }
+      stern.addEventListener('pointerdown', e => e.preventDefault());
+      stern.onclick = () => {
+        if (istFav(o)) { meldung(`"${o.name}" is already a favorite.`); return; }
+        if (!merkeFavorit(o)) return;
+        stern.textContent = '★';
+        stern.classList.add('an');
+      };
+    }
+    return z;
+  };
+  const leerText = t => { const p = document.createElement('p'); p.className = 'leer'; p.textContent = t; liste.appendChild(p); };
+  function zeige() {
+    if (!offen) return;
+    leiste.hidden = false;
+    leiste.querySelectorAll('button').forEach(k => k.classList.toggle('an', k.dataset.r === reiter));
+    liste.innerHTML = '';
+    const text = feld.value.trim(), t = text.toLowerCase();
+    const passt = o => !t || (o.name + ' ' + (o.adresse || '')).toLowerCase().includes(t);
+    if (reiter === 'suche') {
+      if (text.length < 3) leerText('Type an address or place');
+      else if (!treffer || trefferText !== text) leerText('Searching …');
+      else if (!treffer.length) leerText('Nothing found.');
+      else treffer.forEach(o => liste.appendChild(zeile(o)));
+    } else if (reiter === 'verlauf') {
+      const v = verlauf.filter(passt);
+      if (!v.length) leerText(verlauf.length ? 'Nothing matches.' : 'No destinations yet.');
+      v.forEach(o => liste.appendChild(zeile(o)));
+    } else {
+      const f = favoriten.filter(passt);
+      if (!f.length) leerText(favoriten.length ? 'Nothing matches.' : 'No favorites yet.');
+      f.forEach(x => liste.appendChild(zeile({ name: x.name, adresse: '', lat: x.lat, lng: x.lng }, false)));
+    }
+  }
+  const oeffne = () => { offen = true; zeige(); };
+  feld.addEventListener('focus', oeffne);
+  // außerhalb des Suchkastens tippen schließt die Liste (der eingegebene Text bleibt stehen)
+  document.addEventListener('pointerdown', e => { if (offen && !huelle.contains(e.target)) schliesse(); }, true);
+  feld.addEventListener('input', () => {
+    clearTimeout(timer);
+    leeren.hidden = !feld.value;
+    const text = feld.value.trim();
+    nr++;
+    offen = true;
+    zeige();
+    if (reiter !== 'suche' || text.length < 3) return;
+    if (!einst.key) { meldung('Enter the TomTom key in Settings first.', true); return; }
+    timer = setTimeout(async () => {
+      const n = ++nr;
+      try {
+        const r = await sucheOrte(text);
+        if (n !== nr) return;
+        treffer = r; trefferText = text;
+        zeige();
+      } catch (e) { meldung('Search failed: ' + e.message, true); }
+    }, 400);
+  });
+  // im Haus-Reiter nachträglich suchen, wenn man mit Text aus einem anderen Reiter wechselt
+  leiste.querySelector('[data-r="suche"]').addEventListener('click', () => {
+    const text = feld.value.trim();
+    if (text.length >= 3 && trefferText !== text) feld.dispatchEvent(new Event('input'));
+  });
+}
+/** Ort unter einem frei gewählten Namen als Favorit speichern; false = abgebrochen. */
+function merkeFavorit(o) {
+  const name = (prompt('Favorite name:', o.name) || '').trim();
+  if (!name) return false;
+  favoriten.push({ id: uid(), name, lat: o.lat, lng: o.lng, geaendert: new Date().toISOString() });
+  speichere('favoriten', favoriten);
+  zeigeFavoriten();
+  vorabStand = 0;
+  berechneVorab(true);
+  if (ansicht !== 'home') fahrtStatus(`Saved "${name}" as favorite.`);
+  return true;
+}
+richteSucheEin({ feld: $('#suchfeld'), leeren: $('#suchleeren'), liste: $('#treffer'), meldung: startStatus,
+  wahl: o => { fahrModus(); fahreZu(o); } });
+richteSucheEin({ feld: $('#ksuchfeld'), leeren: $('#ksuchleeren'), liste: $('#ktreffer'),
+  meldung: t => fahrtStatus(t), wahl: o => zeigeOrtAufKarte(o) });
+
+// „+“ im Suchkasten: zur Vollbildkarte, Suchkasten kommt mit, Nadel ist scharf
+$('#suchplus').onclick = () => {
+  if (!einst.key) { startStatus('Enter the TomTom key in Settings first.', true); return; }
+  planAn = true;
+  speichere('aktiveFahrt', null);       // immer von vorn: leere Karte, die gerade geladene wird verworfen
+  beendeFavEdit();
+  namefeldFuer = null;
+  $('#namefeld').value = '';
+  $('#ksuchfeld').value = '';
+  $('#ktreffer').innerHTML = '';
+  beginne({ id: null, name: '', leer: true, frei: true, punkte: [] });
+};
+$('#kparkknopf').onclick = () => { if (parken && F) { beendeWahl(false); zeigeStelle(parken, 17); } };
+// „P“ auf dem Home-Screen: flache Karte, auf den Parkplatz zentriert
+$('#parkhome').onclick = () => {
+  if (!parken) return;
+  if (!einst.key) { startStatus('Enter the TomTom key in Settings first.', true); return; }
+  oeffneKarte();
+  zeigeStelle(parken, 17);
+};
+
+$('#key').onchange = e => { einst.key = e.target.value.trim(); speichere('einstellungen', einst); zeigeStart(); };
+$('#ton').onchange = e => { einst.ton = e.target.checked; speichere('einstellungen', einst); };
+$('#verkehrkarte').onchange = e => { einst.verkehrkarte = e.target.checked; speichere('einstellungen', einst); };
+$('#sprache').onchange = e => {
+  einst.sprache = e.target.value;
+  speichere('einstellungen', einst);
+  setzeSprache(einst.sprache);
+  zeigeKacheln(); zeigeMessungen();     // Entfernungen mit Dezimalkomma bzw. -punkt neu
+};
+$('#keyinfo').onclick = () => { const h = $('#keyhilfe'); h.hidden = !h.hidden; $('#keyinfo').classList.toggle('aktiv', !h.hidden); };
+// Beschriftungen auf der Karte (Namen an Markern, Avoid-Notizen) ein/aus – per Klasse am <body>
+const zeigeNamenEinst = () => document.body.classList.toggle('ohne-namen', einst.namen === false);
+zeigeNamenEinst();
+$('#namen').onchange = e => { einst.namen = e.target.checked; speichere('einstellungen', einst); zeigeNamenEinst(); };
+$('#nurfahrorte').onchange = e => { einst.nurFahrorte = e.target.checked; speichere('einstellungen', einst); zeigeOrte(); };
+$('#marker').onchange = e => {
+  einst.marker = e.target.value;
+  speichere('einstellungen', einst);
+  ichMarke?.remove();          // beim nächsten GPS-Signal mit neuem Aussehen
+  ichMarke = null;
+};
+window.weaselMeldung = t => startStatus(t, true);
+
+// ------------------------------------------------------------ Fahrkarte (MapLibre)
+// Vektorkarte von TomTom (Orbis) mit Live-Verkehr. Im Perspektiv-Modus dreht sich die Karte mit der
+// Fahrtrichtung und ist nach vorn gekippt; im Draufsicht-Modus flach und eingenordet.
+
+let karte = null, karteKey = null, ichMarke = null, karteBereit = Promise.resolve();
+let richtungGlatt = null;            // geglättete Fahrtrichtung in Grad
+const GEO_LEER = { type: 'FeatureCollection', features: [] };
+const linieGeo = (punkte, eigenschaften = {}) => ({ type: 'Feature', properties: eigenschaften,
+  geometry: { type: 'LineString', coordinates: punkte.map(p => [p[1], p[0]]) } });
+const datenPuffer = {};
+
+const hell = () => einst.dunkel ? 'dark' : 'light';
+const kartenWunsch = () => einst.key + '|' + einst.verkehrkarte + '|' + einst.dunkel;
+function stilUrl() {
+  return `https://api.tomtom.com/maps/orbis/assets/styles/0.*/style.json?apiVersion=1&key=${einst.key}` +
+    `&map=basic_street-${hell()}` + (einst.verkehrkarte ? `&trafficFlow=flow_relative-${hell()}` : '');
+}
+
+function karteEinrichten() {
+  const wunsch = kartenWunsch();
+  if (karte && karteKey !== wunsch) { karte.remove(); karte = null; ichMarke = null; }
+  if (!karte) {
+    karteKey = wunsch;
+    karte = new maplibregl.Map({
+      container: 'karte', style: stilUrl(), center: [IASI.lng, IASI.lat], zoom: 13,
+      maxPitch: 80, attributionControl: { compact: true },
+    });
+    richteAnkerZiehenEin();
+    richteFingerEin();
+    richteZielEin();
+    karteBereit = new Promise(r => karte.once('load', r)).then(ebenenAnlegen);
+    // Bewegt der Nutzer die Karte selbst (schieben, drehen, kippen), folgt sie nicht mehr automatisch
+    for (const ev of ['dragstart', 'rotatestart', 'pitchstart']) {
+      karte.on(ev, e => {
+        if (!F || !e.originalEvent) return;
+        // Zoomen mit zwei Fingern verschiebt die Karte nebenbei – das ist kein Wegschieben, also weiter folgen
+        if (ev === 'dragstart' && e.originalEvent.touches && e.originalEvent.touches.length > 1) return;
+        F.folgen = false;
+        $('#zentrieren').hidden = false;
+      });
+    }
+    // eigener Zoom bleibt beim Folgen: als Versatz zum automatischen Zoom
+    karte.on('zoom', e => { if (F && e.originalEvent && zoomGlatt != null) F.zoomVersatz = Math.max(-4, Math.min(3, karte.getZoom() - zoomGlatt)); });
+    setInterval(verkehrAuffrischen, VERKEHR_KACHELN_MS);
+    karte.on('idle', ergaenzeMeidenStrecken);
+  }
+  for (const id of ['route', 'stau', 'rueck', 'ziel', 'startp', 'vorschau']) setzeDaten(id, GEO_LEER);
+  ichMarke?.remove();
+  ichMarke = null;
+  angezeigt = null;
+  gleiten = null;
+  zeigeMeiden();
+  zeigeParken();
+  karte.resize();
+}
+
+function ebenenAnlegen() {
+  // eigene Ebenen über die Verkehrslinien von TomTom, aber unter die Beschriftungen
+  const ebenen = karte.getStyle().layers;
+  let ab = ebenen.reduce((m, l, i) => (l.source === 'vectorTilesFlow' ? i : m), -1) + 1;
+  const schrift = (ebenen.slice(ab).find(l => l.type === 'symbol') || ebenen[ab] || {}).id;
+  for (const id of ['meiden', 'route', 'stau', 'rueck', 'ziel', 'startp', 'vorschau']) {
+    karte.addSource(id, { type: 'geojson', data: datenPuffer[id] || GEO_LEER });
+  }
+  const rund = { 'line-cap': 'round', 'line-join': 'round' };
+  const breite = (a, b) => ['interpolate', ['linear'], ['zoom'], 11, a, 18, b];
+  karte.addLayer({ id: 'route-rand', type: 'line', source: 'route', layout: rund,
+    paint: { 'line-color': '#ffffff', 'line-width': breite(6, 22) } }, schrift);
+  karte.addLayer({ id: 'route', type: 'line', source: 'route', layout: rund,
+    paint: { 'line-color': '#1e6fe8', 'line-width': breite(3.5, 15) } }, schrift);
+  // gesperrte Strecken: gelb, halbdurchsichtig, breiter als die Route
+  karte.addLayer({ id: 'meiden', type: 'line', source: 'meiden', layout: rund,
+    paint: { 'line-color': '#facc15', 'line-opacity': 0.55, 'line-width': breite(8, 30) } }, schrift);
+  karte.addLayer({ id: 'stau', type: 'line', source: 'stau', layout: rund,
+    paint: { 'line-color': ['get', 'farbe'], 'line-width': breite(3, 10) } }, schrift);
+  karte.addLayer({ id: 'rueck', type: 'line', source: 'rueck', layout: { 'line-join': 'round' },
+    paint: { 'line-color': '#ff8a00', 'line-width': breite(3.5, 12), 'line-dasharray': [1.4, 1] } }, schrift);
+  // Vorschau beim Anker-Ziehen: wie im Planer weiß unterlegt, blau gestrichelt
+  karte.addLayer({ id: 'vorschau-rand', type: 'line', source: 'vorschau', layout: rund,
+    paint: { 'line-color': '#ffffff', 'line-width': breite(6, 20), 'line-opacity': .85 } }, schrift);
+  karte.addLayer({ id: 'vorschau', type: 'line', source: 'vorschau', layout: { 'line-join': 'round' },
+    paint: { 'line-color': '#2563eb', 'line-width': breite(3.5, 13), 'line-opacity': .95, 'line-dasharray': [1.6, 1.3] } }, schrift);
+  // Orts-Symbole der Karte: ihre ursprünglichen Filter merken, damit wir sie nach Gruppen einschränken können
+  ortsEbenen = ebenen.filter(l => l.type === 'symbol' && l['source-layer'] === 'poi').map(l => ({ id: l.id, filter: l.filter || null }));
+  zeigeOrte();
+  // dunkle Karte: Himmel und Horizont dunkelblau statt weiß
+  if (einst.dunkel) {
+    try { karte.setSky({ 'sky-color': '#0a1a36', 'horizon-color': '#12294d', 'fog-color': '#12294d',
+      'sky-horizon-blend': 0.7, 'horizon-fog-blend': 0.7, 'fog-ground-blend': 0.35, 'atmosphere-blend': 0 }); } catch { /* ältere Karte */ }
+  }
+  karte.addLayer({ id: 'ziel', type: 'circle', source: 'ziel',
+    paint: { 'circle-radius': 9, 'circle-color': '#ff8c00', 'circle-stroke-color': '#fff', 'circle-stroke-width': 3,
+      'circle-pitch-alignment': 'map' } });
+  karte.addLayer({ id: 'startp', type: 'circle', source: 'startp',
+    paint: { 'circle-radius': 8, 'circle-color': '#1f9d4c', 'circle-stroke-color': '#fff', 'circle-stroke-width': 3,
+      'circle-pitch-alignment': 'map' } });
+}
+// Beim Fahren nur Orte zeigen, die fürs Fahren zählen (Tanken/Laden/Werkstatt, Parken, Bahnhof/Flughafen, Krankenhaus/Apotheke);
+// Läden, Lokale, Banken, Behörden, Hotels usw. fallen weg. Im Planungsmodus bleibt alles sichtbar – hilft beim Zielen.
+// Aus „transport“ und „healthcare“ zählt nur ein Teil: Bahnhof/Flughafen ja, Bus-/Tram-Halt und Taxistand nein;
+// Krankenhaus ja, Praxen und Apotheken nein (die tauchen sonst bei nahem Zoom massenhaft auf).
+const FAHR_ORTE = ['driving', 'parking'];
+const FAHR_NICHT = ['bus_station', 'bus_stop', 'public_transport_station', 'public_transport_platform', 'public_transport_stop', 'taxi_stand', 'tram_stop'];
+let ortsEbenen = [];
+function zeigeOrte() {
+  if (!karte) return;
+  const nur = einst.nurFahrorte !== false && !planAn;
+  for (const e of ortsEbenen) {
+    try {
+      if (!karte.getLayer(e.id)) continue;
+      const gruppe = ['any', ['match', ['get', 'group'], FAHR_ORTE, true, false],
+        ['all', ['==', ['get', 'group'], 'transport'], ['match', ['get', 'category'], FAHR_NICHT, false, true]],
+        ['==', ['get', 'category'], 'hospital']];
+      karte.setFilter(e.id, nur ? (e.filter ? ['all', e.filter, gruppe] : gruppe) : e.filter);
+    } catch { /* Stil lädt gerade */ }
+  }
+}
+const punktGeo = p => ({ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [p.lng, p.lat] } });
+
+// Parkplatz: weißes P auf blauem Quadrat – auf jeder Karte, egal welche Route; Tipp darauf fragt nach dem Löschen
+let parkMarke = null;
+function zeigeParken() {
+  parkMarke?.remove();
+  parkMarke = null;
+  $('#parkhome').hidden = !parken;
+  $('#kparkknopf').hidden = !parken;
+  if (!karte || !parken) return;
+  const el = document.createElement('div');
+  el.className = 'parkmarke';
+  el.textContent = 'P';
+  el.title = 'Parking spot – tap to remove';
+  el.addEventListener('pointerdown', ev => starteZug(ev, { art: 'park' }));
+  el.addEventListener('click', ev => ev.stopPropagation());
+  parkMarke = new maplibregl.Marker({ element: el }).setLngLat([parken.lng, parken.lat]).addTo(karte);
+}
+function parkeHier(ort) {
+  parken = { lat: ort.lat, lng: ort.lng, name: ort.name, zeit: new Date().toISOString() };
+  speichere('parken', parken);
+  zeigeParken();
+  fahrtStatus('Parking spot saved');
+}
+
+// „Avoid“: gesperrte Strecke entlang der Straße (Standard 100 m, das Zeichen sitzt in der Mitte), gelb halbdurchsichtig.
+// Kurz antippen = Löschen anbieten; 1 s gedrückt halten, dann ziehen = Strecke kürzer/länger (Abstand Finger–Mitte = halbe Länge).
+const MEIDEN_LAENGE = 100, MEIDEN_MIN = 20, MEIDEN_MAX = 2000;
+const STRASSEN_AUS = new Set(['path', 'track', 'pedestrian', 'footway', 'cycleway', 'steps', 'bridleway']);
+/** Straßenstück aus den Kartenkacheln: ab dem Punkt in beide Richtungen je halbe Länge der Straße folgen
+ *  (an Kreuzungen geradeaus, gleicher Name bevorzugt). Liefert { lat, lng, strecke } oder null. */
+function strassenStueck(ort, laenge) {
+  if (!karte || !karte.getSource('vectorTiles')) return null;
+  let feats;
+  try { feats = karte.querySourceFeatures('vectorTiles', { sourceLayer: 'roads' }); } catch { return null; }
+  const kx = 111320 * Math.cos(ort.lat * Math.PI / 180), ky = 110540;
+  const P = q => [(q[0] - ort.lng) * kx, (q[1] - ort.lat) * ky];             // Meter um den Punkt
+  const segs = [];
+  for (const f of feats) {
+    const pr = f.properties || {};
+    if (STRASSEN_AUS.has(pr.category) || STRASSEN_AUS.has(pr.subcategory)) continue;
+    const g = f.geometry, linien = g.type === 'LineString' ? [g.coordinates] : g.type === 'MultiLineString' ? g.coordinates : [];
+    for (const l of linien) for (let i = 0; i < l.length - 1; i++) {
+      const a = P(l[i]), b = P(l[i + 1]);
+      if (Math.min(Math.hypot(...a), Math.hypot(...b)) > laenge + 400) continue;
+      if (Math.hypot(b[0] - a[0], b[1] - a[1]) < 0.05) continue;
+      segs.push({ a, b, name: pr.name || '' });
+    }
+  }
+  if (!segs.length) return null;
+  const proj = (s, p) => {
+    const dx = s.b[0] - s.a[0], dy = s.b[1] - s.a[1], l2 = dx * dx + dy * dy;
+    const t = Math.max(0, Math.min(1, ((p[0] - s.a[0]) * dx + (p[1] - s.a[1]) * dy) / l2));
+    const q = [s.a[0] + t * dx, s.a[1] + t * dy];
+    return { t, q, d: Math.hypot(q[0] - p[0], q[1] - p[1]) };
+  };
+  let best = null;
+  for (const s of segs) { const r = proj(s, [0, 0]); if (!best || r.d < best.r.d) best = { s, r }; }
+  if (best.r.d > 40) return null;                                         // keine Straße in der Nähe
+  const start = best.r.q, name = best.s.name;
+  const norm = v => { const l = Math.hypot(v[0], v[1]) || 1; return [v[0] / l, v[1] / l]; };
+  const dir0 = norm([best.s.b[0] - best.s.a[0], best.s.b[1] - best.s.a[1]]);
+  // in Richtung r laufen, bis die Länge erreicht ist
+  const laufe = (r0, rest) => {
+    const pfad = [];
+    let p = start, r = r0, n = 0;
+    while (rest > 0.5 && n++ < 400) {
+      // nächstes Stück: geht durch p (±2 m), zeigt ungefähr in Richtung r; geradeaus und gleicher Name bevorzugt
+      let wahl = null;
+      for (const s of segs) {
+        const pr = proj(s, p);
+        if (pr.d > 2) continue;
+        for (const [von, nach] of [[s.a, s.b], [s.b, s.a]]) {
+          const v = [nach[0] - p[0], nach[1] - p[1]], l = Math.hypot(v[0], v[1]);
+          if (l < 0.5) continue;
+          const u = [v[0] / l, v[1] / l], cos = u[0] * r[0] + u[1] * r[1];
+          if (cos < 0.5) continue;                                              // mehr als 60° Knick: nicht weiter
+          const wert = cos + (s.name && s.name === name ? 0.3 : 0);
+          if (!wahl || wert > wahl.wert) wahl = { wert, nach, u, l };
+        }
+      }
+      if (!wahl) break;
+      const schritt = Math.min(wahl.l, rest);
+      p = [p[0] + wahl.u[0] * schritt, p[1] + wahl.u[1] * schritt];
+      r = wahl.u;
+      rest -= schritt;
+      pfad.push(p);
+    }
+    return pfad;
+  };
+  const vor = laufe(dir0, laenge / 2), zurueck = laufe([-dir0[0], -dir0[1]], laenge / 2);
+  const zuLL = q => [+(ort.lat + q[1] / ky).toFixed(6), +(ort.lng + q[0] / kx).toFixed(6)];
+  const pts = [...zurueck.reverse(), start, ...vor];
+  // fast gleiche Punkte zusammenfassen
+  const glatt = pts.filter((q, i) => i === 0 || Math.hypot(q[0] - pts[i - 1][0], q[1] - pts[i - 1][1]) > 1);
+  if (glatt.length < 2) return null;
+  const c = zuLL(start);
+  return { lat: c[0], lng: c[1], strecke: glatt.map(zuLL) };
+}
+const streckenLaenge = st => { let d = 0; for (let i = 1; i < st.length; i++) d += abstandM({ lat: st[i - 1][0], lng: st[i - 1][1] }, { lat: st[i][0], lng: st[i][1] }); return d; };
+function zeigeMeidenLinien() {
+  setzeDaten('meiden', { type: 'FeatureCollection', features: meiden.filter(m => m.strecke && m.strecke.length >= 2).map(m => linieGeo(m.strecke)) });
+}
+let meidenMarken = [];
+function zeigeMeiden() {
+  meidenMarken.forEach(m => m.remove());
+  meidenMarken = [];
+  if (!karte) return;
+  zeigeMeidenLinien();
+  for (const m of meiden) {
+    const el = document.createElement('div');
+    el.className = 'meidmarke';
+    el.innerHTML = '<span class="zeichen">!</span>';
+    if (m.text) { const t = document.createElement('span'); t.className = 'meidtext'; t.translate = false; t.textContent = m.text; el.appendChild(t); }
+    el.title = 'Avoided stretch – tap to remove, hold to change the length';
+    el.addEventListener('pointerdown', ev => meidenZiehen(ev, m, el));
+    el.addEventListener('click', ev => ev.stopPropagation());
+    meidenMarken.push(new maplibregl.Marker({ element: el }).setLngLat([m.lng, m.lat]).addTo(karte));
+  }
+}
+/** Alte Sperren (nur ein Punkt) bekommen ihre Strecke, sobald die Kacheln an der Stelle geladen sind. */
+function ergaenzeMeidenStrecken() {
+  if (!karte || karte.getZoom() < 14) return;
+  const b = karte.getBounds();
+  let neu = false;
+  for (const m of meiden) {
+    if (m.strecke || !b.contains([m.lng, m.lat])) continue;
+    const st = strassenStueck(m, m.laenge || MEIDEN_LAENGE);
+    if (!st) continue;
+    Object.assign(m, st, { laenge: Math.round(streckenLaenge(st.strecke)) });
+    neu = true;
+  }
+  if (neu) { speichere('meiden', meiden); zeigeMeiden(); }
+}
+function meidenZiehen(ev, m, el) {
+  if (ev.button !== 0) return;
+  ev.stopPropagation();
+  const id = ev.pointerId, sx = ev.clientX, sy = ev.clientY;
+  let aktiv = false, ring = null, plan = null, laeuft = false, label = null;
+  try { el.setPointerCapture(id); } catch { /* egal */ }
+  // Finger auf dem Zeichen verschiebt nicht die Karte
+  const warPan = karte.dragPan.isEnabled();
+  if (warPan) karte.dragPan.disable();
+  const timer = setTimeout(() => {
+    aktiv = true;
+    ring = zeigeRing(sx, sy);
+    label = document.createElement('span');
+    label.className = 'meidlaenge';
+    label.textContent = `${m.laenge || MEIDEN_LAENGE} m`;
+    el.appendChild(label);
+    if (window.Android && Android.vibriere) Android.vibriere(40);
+  }, 1000);
+  const neu = e => {
+    const r = karte.getContainer().getBoundingClientRect();
+    const ll = karte.unproject([e.clientX - r.left, e.clientY - r.top]);
+    const halb = abstandM({ lat: ll.lat, lng: ll.lng }, m);
+    const laenge = Math.round(Math.min(MEIDEN_MAX, Math.max(MEIDEN_MIN, halb * 2)) / 10) * 10;
+    if (plan === laenge) return;
+    plan = laenge;
+    if (laeuft) return;
+    laeuft = true;
+    requestAnimationFrame(() => {
+      laeuft = false;
+      const st = strassenStueck(m, plan);
+      if (st) { m.strecke = st.strecke; m.laenge = plan; zeigeMeidenLinien(); }
+      label.textContent = `${plan} m`;
+    });
+  };
+  const bewege = e => {
+    if (e.pointerId !== id) return;
+    if (!aktiv) { if (Math.hypot(e.clientX - sx, e.clientY - sy) > 10) aufraeumen(); return; }
+    ring.style.transform = `translate(${e.clientX}px, ${e.clientY}px)`;
+    neu(e);
+  };
+  const ende = e => {
+    if (e.pointerId !== id) return;
+    const war = aktiv;
+    aufraeumen();
+    if (e.type !== 'pointerup') return;
+    if (!war) {
+      if (Math.hypot(e.clientX - sx, e.clientY - sy) <= 10) loesche(meiden, m, 'meiden', `Stop avoiding "${m.text || m.name || 'this stretch'}"?`, () => { zeigeMeiden(); meidenGeaendert(); });
+      return;
+    }
+    m.geaendert = new Date().toISOString();
+    speichere('meiden', meiden);
+    zeigeMeiden();
+    meidenGeaendert(`Avoided stretch: ${m.laenge} m`);
+  };
+  function aufraeumen() {
+    clearTimeout(timer);
+    if (warPan) karte.dragPan.enable();
+    if (ring) ring.remove();
+    if (label) label.remove();
+    el.removeEventListener('pointermove', bewege);
+    el.removeEventListener('pointerup', ende);
+    el.removeEventListener('pointercancel', ende);
+  }
+  el.addEventListener('pointermove', bewege);
+  el.addEventListener('pointerup', ende);
+  el.addEventListener('pointercancel', ende);
+}
+function meideStrasse(ort) {
+  // kurze Meldung, die neben dem Zeichen auf der Karte steht (leer lassen geht auch; Abbrechen = nicht meiden)
+  const text = prompt('Short note for this spot (shown on the map):', '');
+  if (text == null) return;
+  const st = strassenStueck(ort, MEIDEN_LAENGE);
+  meiden.push({ id: uid(), name: ort.name, lat: ort.lat, lng: ort.lng, ...(st || {}), laenge: st ? Math.round(streckenLaenge(st.strecke)) : 0,
+    text: text.trim().slice(0, 60), geaendert: new Date().toISOString() });
+  speichere('meiden', meiden);
+  zeigeMeiden();
+  meidenGeaendert('Street avoided');
+}
+/** Nach jeder Änderung an den Sperren: gespeicherte Routen prüfen, laufende freie Fahrt neu rechnen. */
+function meidenGeaendert(text = 'Avoided streets changed') {
+  vorabStand = 0;
+  meidenFest.clear();                    // Strecken haben sich geändert: alles einmal neu prüfen
+  fahrtStatus(text + ' – checking your routes …');
+  umfahreMeiden().then(n => {
+    fahrtStatus(n ? `${text} – ${n} saved route${n === 1 ? '' : 's'} rerouted` : text);
+    if (!F || F.route.leer) return;
+    if (F.route.frei && F.pos) ladeGrundroute(F);                               // freie Fahrt: sofort neu rechnen
+    else if (F.abseits) { F.rueckLaeuft = false; berechneRueckweg(); }
+  });
+}
+
+/** Schneidet die Linie [[lat, lng], …] das Rechteck {s, w, n, o}? (Liang-Barsky je Teilstück) */
+function legSchneidet(leg, r) {
+  for (let i = 0; i < leg.length - 1; i++) {
+    const [y0, x0] = leg[i], [y1, x1] = leg[i + 1], dx = x1 - x0, dy = y1 - y0;
+    let t0 = 0, t1 = 1, ok = true;
+    for (const [pp, q] of [[-dx, x0 - r.w], [dx, r.o - x0], [-dy, y0 - r.s], [dy, r.n - y0]]) {
+      if (pp === 0) { if (q < 0) { ok = false; break; } continue; }
+      const t = q / pp;
+      if (pp < 0) { if (t > t1) { ok = false; break; } if (t > t0) t0 = t; }
+      else { if (t < t0) { ok = false; break; } if (t < t1) t1 = t; }
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+/** Läuft dieser Abschnitt durch die Sperre (schneidet eines ihrer Rechtecke)? */
+const legTrifft = (leg, m) => rechteckeVon(m).some(r => legSchneidet(leg, r));
+/** Sperren gelten für ALLE festen Routen: jeder gespeicherte Abschnitt, der durch eine Sperre läuft, wird
+ *  einmal neu berechnet (zwischen seinen beiden Punkten, um die Sperre herum) und so gespeichert. Abschnitte,
+ *  die sich nicht umfahren lassen (z. B. ein Routenpunkt liegt in der Sperre), bleiben und werden gemerkt. */
+let meidenLaeuft = false;
+const meidenFest = new Set(lade('meidenFest', []));
+async function umfahreMeiden() {
+  if (meidenLaeuft || !einst.key || !meiden.length) return 0;
+  meidenLaeuft = true;
+  let n = 0;
+  const pruefe = async r => {
+    let neu = false;
+    for (let i = 0; i < r.linie.length; i++) {
+      if (!r.linie[i]) continue;
+      const treffer = meiden.filter(m => legTrifft(r.linie[i], m));
+      if (!treffer.length) continue;
+      const a = r.punkte[i], b = r.punkte[i + 1];
+      const schl = `${a.lat},${a.lng}>${b.lat},${b.lng}|${treffer.map(m => m.id).sort().join(',')}`;
+      if (meidenFest.has(schl)) continue;
+      let leg;
+      try { leg = rundeLinie((await tomtom([a, b], false, { verkehr: false })).legs)[0]; } catch { continue; }   // später nochmal
+      if (meiden.some(m => legTrifft(leg, m))) { meidenFest.add(schl); continue; }
+      r.linie = r.linie.slice();
+      r.linie[i] = leg;
+      neu = true;
+    }
+    return neu;
+  };
+  try {
+    for (const r of routen.slice()) {
+      if (!linieGueltig(r) || !await pruefe(r)) continue;
+      r.geaendert = new Date().toISOString();
+      n++;
+      // dieselbe Route wird gerade gefahren: die neue Strecke übernehmen
+      if (F && F.route.id === r.id && !F.geaendert && F.route.punkte.length === r.punkte.length) {
+        F.route.linie = r.linie.slice();
+        ladeGrundroute(F);
+      }
+    }
+    // noch nicht gespeicherte, geplante Route auf der Karte
+    if (F && !F.route.frei && !F.route.id && linieGueltig(F.route) && await pruefe(F.route)) ladeGrundroute(F);
+  } finally { meidenLaeuft = false; }
+  speichere('meidenFest', [...meidenFest]);
+  if (n) { speichere('routen', routen); vorabStand = 0; if (ansicht === 'home') { zeigeRouten(); berechneVorab(true); } }
+  return n;
+}
+setTimeout(() => umfahreMeiden().then(n => { if (n && ansicht === 'home') startStatus(`${n} route${n === 1 ? '' : 's'} rerouted around avoided streets.`); }), 2500);
+
+function setzeDaten(id, geo) {
+  datenPuffer[id] = geo;
+  karteBereit.then(() => { const q = karte && karte.getSource(id); if (q) q.setData(datenPuffer[id]); });
+}
+
+/** Verkehrs-Kacheln regelmäßig neu laden (Live-Verkehr). */
+function verkehrAuffrischen() {
+  if (!karte || !karte.isStyleLoaded()) return;
+  try {
+    for (const id of Object.keys(karte.getStyle().sources)) {
+      const q = karte.getSource(id);
+      if (!q || !q.tiles || !q.setTiles || !q.tiles.some(u => /traffic/i.test(u))) continue;
+      q.setTiles(q.tiles.map(u => u.replace(/([?&])_t=\d+/, '$1').replace(/[?&]$/, '') +
+        (u.includes('?') ? '&' : '?') + '_t=' + Date.now()));
+    }
+  } catch { /* nächster Versuch beim nächsten Intervall */ }
+}
+
+const STAU_FARBE = { 0: '#9ca3af', 1: '#eab308', 2: '#f97316', 3: '#dc2626', 4: '#7f1d1d' };
+
+let stauRoh = null;
+/** startOff = Meter entlang der Route, bei denen diese Linie beginnt (ETA rechnet nur den Rest). */
+function zeichneStau(linie, stau, startOff = 0) {
+  const kum = [0];
+  for (let i = 1; i < linie.length; i++) {
+    const [ax, ay] = xy(linie[i - 1][0], linie[i - 1][1]), [bx, by] = xy(linie[i][0], linie[i][1]);
+    kum.push(kum[i - 1] + Math.hypot(bx - ax, by - ay));
+  }
+  stauRoh = { linie, stau, startOff, kum };
+  maleStau();
+}
+/** Stau-Abschnitte zeichnen – nur was noch vor uns liegt. */
+function maleStau() {
+  if (!stauRoh) return;
+  const { linie, stau, startOff, kum } = stauRoh;
+  const ab = F && !F.abseits ? (abgefahren || 0) - startOff : -1;
+  // nur echte Verzögerungen einfärben (Grad 0 = keine: dort bleibt die Route blau)
+  setzeDaten('stau', { type: 'FeatureCollection', features: stau.filter(s => s.bis > s.von && s.grad >= 1).map(s => {
+    let von = s.von;
+    while (von < s.bis && kum[von] < ab) von++;
+    return von < s.bis ? linieGeo(linie.slice(von, s.bis + 1), { farbe: STAU_FARBE[s.grad] || '#f97316' }) : null;
+  }).filter(Boolean) });
+}
+
+/** Anteil der Linie (0…1) bei d Metern – in Karten-Einheiten, damit er exakt zur Zeichnung passt. */
+function anteilAuf(d) {
+  const K = F.kum, Mk = F.kumM;
+  if (!Mk || Mk.length !== K.length) return d / F.gesamt;
+  d = Math.max(0, Math.min(d, F.gesamt));
+  let lo = 1, hi = K.length - 1;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (K[m] < d) lo = m + 1; else hi = m; }
+  const t = (d - K[lo - 1]) / ((K[lo] - K[lo - 1]) || 1);
+  return (Mk[lo - 1] + t * (Mk[lo] - Mk[lo - 1])) / (Mk[Mk.length - 1] || 1);
+}
+
+// Abgefahrene Strecke: die Linie wird an der eigenen Position abgeschnitten (nur der Rest wird gezeichnet).
+// Früher per Farbverlauf ausgeblendet – das ließ in der Karte ganze Kachelstücke der Linie verschwinden.
+let abgefahren = 0, abgefahrenGemalt = -99, abgefahrenZeit = 0, abgefahrenTimer = null;
+function maleAbgefahren(sofort = false) {
+  if (!F || !F.linie) return;
+  const d = Math.max(0, Math.min(abgefahren, F.gesamt - 1));
+  if (!sofort && Math.abs(d - abgefahrenGemalt) < 2) return;
+  const jetzt = performance.now();
+  if (!sofort && jetzt - abgefahrenZeit < 150) {          // höchstens ~6-mal pro Sekunde neu zeichnen
+    if (!abgefahrenTimer) abgefahrenTimer = setTimeout(() => { abgefahrenTimer = null; maleAbgefahren(); }, 160);
+    return;
+  }
+  abgefahrenZeit = jetzt;
+  abgefahrenGemalt = d;
+  setzeDaten('route', linieGeo(restLinie(d)));
+}
+/** Die Routenlinie ab d Metern. */
+function restLinie(d) {
+  if (d <= 0) return F.linie;
+  const K = F.kum;
+  let lo = 1, hi = K.length - 1;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (K[m] <= d) lo = m + 1; else hi = m; }
+  const p = punktAuf(d);
+  return [[p.lat, p.lng], ...F.linie.slice(lo)];
+}
+
+// Eigene Position: wieselfarbenes Dreieck oder wieselfarbenes Auto (von oben), Spitze = Fahrtrichtung
+const WIESEL = '#c46a32';
+const MARKER_SVG = {
+  dreieck: `<svg viewBox="0 0 48 48" class="mit"><circle cx="24" cy="24" r="23" fill="rgba(196,106,50,.2)"/>
+      <path d="M24 4 L40 40 L24 31 L8 40 Z" fill="${WIESEL}" stroke="#fff" stroke-width="3.5" stroke-linejoin="round"/></svg>`,
+  auto: `<svg viewBox="0 0 48 48" class="mit"><circle cx="24" cy="24" r="23" fill="rgba(196,106,50,.2)"/>
+      <rect x="11" y="10.5" width="4" height="8" rx="1.5" fill="#2a1a12"/><rect x="33" y="10.5" width="4" height="8" rx="1.5" fill="#2a1a12"/>
+      <rect x="11" y="29.5" width="4" height="8" rx="1.5" fill="#2a1a12"/><rect x="33" y="29.5" width="4" height="8" rx="1.5" fill="#2a1a12"/>
+      <rect x="13.5" y="4" width="21" height="40" rx="8" fill="${WIESEL}" stroke="#fff" stroke-width="2.5"/>
+      <path d="M17 15 Q24 11 31 15 L30 20 Q24 18 18 20 Z" fill="#2c3e46"/>
+      <path d="M18 33 Q24 35 30 33 L31 37 Q24 39.5 17 37 Z" fill="#2c3e46"/>
+      <rect x="17.5" y="21" width="13" height="10" rx="2.5" fill="#d98a52"/>
+      <circle cx="17.5" cy="6.8" r="1.6" fill="#fff6c7"/><circle cx="30.5" cy="6.8" r="1.6" fill="#fff6c7"/></svg>`,
+};
+const MARKER_OHNE = `<svg viewBox="0 0 48 48" class="ohne"><circle cx="24" cy="24" r="23" fill="rgba(196,106,50,.2)"/>
+      <circle cx="24" cy="24" r="11" fill="${WIESEL}" stroke="#fff" stroke-width="3.5"/></svg>`;
+
+// Eigene Position gleitet zwischen zwei GPS-Signalen (typisch 1 pro Sekunde) Bild für Bild weiter,
+// die Kamera folgt im selben Takt – statt einmal pro Sekunde zu springen.
+let angezeigt = null;            // gerade gezeichnete Position { lat, lng, r }
+let gleiten = null;              // { von, nach, t0, dauer }
+let letzterFix = 0, bildLaeuft = false, fixAbstand = 1000;
+// Neigung der Karte vom Regler: 29° = flache, eingenordete 2D-Karte, darüber 3D mit Drehung nach Fahrtrichtung
+const KIPP_2D = 29, KIPP_MAX = 80;
+const kippWert = () => Math.min(KIPP_MAX, Math.max(KIPP_2D, Number(einst.kipp) || 60));
+const ist3D = () => kippWert() > KIPP_2D;
+
+const abstandM = (a, b) => { const [ax, ay] = xy(a.lat, a.lng), [bx, by] = xy(b.lat, b.lng); return Math.hypot(ax - bx, ay - by); };
+function winkelMisch(a, b, t) {
+  if (a == null) return b;
+  if (b == null) return a;
+  const d = ((b - a + 540) % 360) - 180;
+  return (a + d * t + 360) % 360;
+}
+
+/** Punkt und Richtung bei d Metern entlang der Routenlinie. */
+function punktAuf(d) {
+  const K = F.kum, L = F.linie;
+  d = Math.max(0, Math.min(d, F.gesamt));
+  let lo = 1, hi = K.length - 1;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (K[m] < d) lo = m + 1; else hi = m; }
+  const t = (d - K[lo - 1]) / ((K[lo] - K[lo - 1]) || 1);
+  return { lat: L[lo - 1][0] + t * (L[lo][0] - L[lo - 1][0]), lng: L[lo - 1][1] + t * (L[lo][1] - L[lo - 1][1]) };
+}
+function richtungAuf(d) {
+  // etwas zurück und etwas voraus: Kurven werden weich durchfahren statt an jedem Knick zu springen
+  const a = punktAuf(d - 10), b = punktAuf(d + 16);
+  const [ax, ay] = xy(a.lat, a.lng), [bx, by] = xy(b.lat, b.lng);
+  return (Math.atan2(bx - ax, by - ay) * 180 / Math.PI + 360) % 360;
+}
+
+const VOR_M = 20, ABBIEGEN_MINUS_M = 10;
+/** Auf der Route: Position auf die Linie setzen und entlang der Linie gleiten (kein seitliches Zittern). */
+function zeigeIchAufRoute(off, tempo) {
+  if (!karte || !F.linie) return;
+  // GPS hinkt beim Fahren hinterher: den Pfeil bis zu 20 m voraus setzen (ab ~30 km/h voll, im Stand gar nicht)
+  off = Math.min(F.gesamt, off + Math.min(VOR_M, Math.max(0, tempo || 0) * 2.5));
+  const alt = angezeigt && angezeigt.linie === F.linie && angezeigt.off != null ? angezeigt.off : null;
+  if (alt != null && off < alt && alt - off < 25) off = alt;                  // GPS-Rauschen: nie rückwärts rollen
+  if (alt != null && tempo < 0.8 && Math.abs(off - alt) < 6) off = alt;       // im Stand ruhig bleiben
+  const p = punktAuf(off);
+  zeigeIch(p.lat, p.lng, richtungAuf(off), { off, linie: F.linie });
+}
+
+function zeigeIch(lat, lng, richtung, aufRoute = null) {
+  if (!karte) return;
+  const nach = { lat, lng, r: richtung >= 0 ? richtung : richtungGlatt, off: aufRoute ? aufRoute.off : null,
+    linie: aufRoute ? aufRoute.linie : null };
+  if (aufRoute) richtungGlatt = nach.r;
+  const jetzt = performance.now();
+  // Gleitdauer ≈ Abstand der GPS-Signale (etwas länger, damit der Pfeil nicht vor dem nächsten Signal stehen bleibt)
+  if (letzterFix) fixAbstand = fixAbstand * 0.7 + Math.min(2000, jetzt - letzterFix) * 0.3;
+  const dauer = Math.min(1600, Math.max(250, fixAbstand * 1.15));
+  letzterFix = jetzt;
+  if (!angezeigt || !ichMarke || abstandM(angezeigt, nach) > 300) {   // erstes Signal oder großer Sprung: nicht gleiten
+    angezeigt = nach;
+    gleiten = null;
+    if (nach.off != null) { abgefahren = nach.off; maleAbgefahren(); }
+    zeichneIchMarke();
+    kameraAuf();
+    return;
+  }
+  gleiten = { von: { ...angezeigt }, nach, t0: jetzt, dauer };
+  if (!bildLaeuft) { bildLaeuft = true; requestAnimationFrame(bild); }
+}
+
+function bild(jetzt) {
+  if (!gleiten || !karte) { bildLaeuft = false; return; }
+  const t = Math.min(1, (jetzt - gleiten.t0) / gleiten.dauer);
+  const { von, nach } = gleiten;
+  if (von.off != null && nach.off != null && von.linie === nach.linie && F && F.linie === nach.linie) {
+    const d = von.off + (nach.off - von.off) * t;
+    const q = punktAuf(d);
+    angezeigt = { lat: q.lat, lng: q.lng, r: richtungAuf(d), off: d, linie: nach.linie };
+    if (Math.abs(d - abgefahren) > 1.5) { abgefahren = d; maleAbgefahren(); }
+  } else {
+    angezeigt = { lat: von.lat + (nach.lat - von.lat) * t, lng: von.lng + (nach.lng - von.lng) * t,
+      r: winkelMisch(von.r, nach.r, t), off: null, linie: null };
+  }
+  zeichneIchMarke();
+  kameraAuf();
+  if (t < 1) requestAnimationFrame(bild);
+  else {
+    // am Ziel des Gleitens die Lage auf der Linie behalten – sonst gleitet der nächste Schritt wieder
+    // „frei“ und die Linie unter dem Pfeil wird nicht gelöscht
+    angezeigt = { ...angezeigt, off: nach.off, linie: nach.linie };
+    if (nach.off != null && F && F.linie === nach.linie) { abgefahren = nach.off; maleAbgefahren(); }
+    gleiten = null; bildLaeuft = false;
+  }
+}
+
+function zeichneIchMarke() {
+  if (!ichMarke) {
+    const el = document.createElement('div');
+    el.className = 'ich';
+    el.innerHTML = (MARKER_SVG[einst.marker] || MARKER_SVG.dreieck) + MARKER_OHNE;
+    ichMarke = new maplibregl.Marker({ element: el, rotationAlignment: 'map', pitchAlignment: 'viewport', subpixelPositioning: true })
+      .setLngLat([angezeigt.lng, angezeigt.lat]).addTo(karte);
+  }
+  ichMarke.setLngLat([angezeigt.lng, angezeigt.lat]);
+  ichMarke.getElement().classList.toggle('ohne-richtung', angezeigt.r == null);
+  if (angezeigt.r != null) ichMarke.setRotation(angezeigt.r);
+}
+
+// Automatischer Zoom nach Tempo: langsam = nah (Stadt, Abbiegen), schnell = weiter weg (mehr Vorausblick).
+// Kurz vor einem Manöver wird wieder herangezoomt. Eigener Zoom mit zwei Fingern bleibt als Versatz erhalten.
+const ZOOM_STUFEN = [[0, 17.7], [30, 17.6], [50, 17.1], [80, 16.4], [120, 15.5]];   // km/h → Zoom in der 3D-Ansicht
+let tempoGlatt = 0, zoomGlatt = null, zoomZeit = 0;
+function zoomWunsch() {
+  const kmh = tempoGlatt * 3.6, S = ZOOM_STUFEN;
+  let z = S[S.length - 1][1];
+  for (let i = 1; i < S.length; i++) {
+    if (kmh <= S[i][0]) { z = S[i - 1][1] + (S[i][1] - S[i - 1][1]) * (kmh - S[i - 1][0]) / (S[i][0] - S[i - 1][0]); break; }
+  }
+  // vor dem nächsten Abbiegen (ab 300 m, voll ab 120 m) heranzoomen
+  const G = F && (F.abseits ? F.rueck : F);
+  if (G && G.anw) {
+    const a = G.anw.find(x => x.off > G.fortschritt + 5);
+    if (a) { const d = a.off - G.fortschritt; if (d < 300) z = Math.max(z, z + (17.4 - z) * Math.min(1, (300 - d) / 180)); }
+  }
+  return z - (ist3D() ? 0 : 1);          // die flache Karte zeigt bei gleichem Zoom weniger Vorausblick
+}
+/** Aktueller Zoom: gleitet weich zum Wunsch (höchstens ~0,35 Stufen pro Sekunde). */
+function zoomJetzt() {
+  const ziel = zoomWunsch(), jetzt = performance.now();
+  if (zoomGlatt == null || jetzt - zoomZeit > 3000) zoomGlatt = ziel;
+  else { const m = 0.35 * (jetzt - zoomZeit) / 1000; zoomGlatt += Math.max(-m, Math.min(m, ziel - zoomGlatt)); }
+  zoomZeit = jetzt;
+  return zoomGlatt + ((F && F.zoomVersatz) || 0);
+}
+
+/** Kamerawerte: Perspektive (gedreht, stark gekippt, eigene Position im unteren Drittel) oder Draufsicht. */
+function kameraZiel() {
+  const h = karte.getContainer().clientHeight;
+  const p = angezeigt || F.pos;
+  if (ist3D()) {
+    return { center: [p.lng, p.lat], pitch: kippWert(), zoom: zoomJetzt(),
+      bearing: (angezeigt && angezeigt.r != null) ? angezeigt.r : karte.getBearing(),
+      padding: { top: h * 0.45, bottom: 0, left: 0, right: 0 } };
+  }
+  // flache 2D-Karte: nicht eingenordet, sondern wie in 3D mit der Straße nach vorn
+  return { center: [p.lng, p.lat], pitch: 0, zoom: zoomJetzt(),
+    bearing: (angezeigt && angezeigt.r != null) ? angezeigt.r : karte.getBearing(),
+    padding: { top: h * 0.3, bottom: 0, left: 0, right: 0 } };
+}
+
+/** Überblick: flach, in der aktuellen Drehung, so weit zurück, dass die (restliche) Strecke knapp ins Bild passt. */
+function zeigeUebersicht() {
+  if (!karte || !F || !F.linie) return false;
+  const pts = restLinie(Math.max(0, Math.min(abgefahren, F.gesamt - 1))).map(q => maplibregl.MercatorCoordinate.fromLngLat([q[1], q[0]]));
+  const w = karte.getBearing() * Math.PI / 180, c = Math.cos(w), s = Math.sin(w);
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const m of pts) {                                   // in das gedrehte Bild umrechnen
+    const x = m.x * c + m.y * s, y = -m.x * s + m.y * c;
+    x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+  }
+  const el = karte.getContainer(), R = el.getBoundingClientRect();
+  const oben = Math.max(0, $('#kopf').getBoundingClientRect().bottom - R.top) + 30;
+  const unten = Math.max(0, R.bottom - $('#unten').getBoundingClientRect().top) + 30;
+  const pad = { top: oben, bottom: unten, left: 36, right: 36 };
+  const bw = Math.max(50, R.width - pad.left - pad.right), bh = Math.max(50, R.height - pad.top - pad.bottom);
+  const zoom = Math.min(17, Math.log2(Math.min(bw / ((x1 - x0) || 1e-9), bh / ((y1 - y0) || 1e-9)) / 512));
+  const mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+  const mitte = new maplibregl.MercatorCoordinate(mx * c - my * s, mx * s + my * c).toLngLat();
+  F.uebersicht = { folgte: !!F.folgen };
+  F.folgen = false;
+  $('#zentrieren').hidden = false;
+  weichBis = performance.now() + 600;
+  karte.easeTo({ center: mitte, zoom, pitch: 0, bearing: karte.getBearing(), padding: pad, duration: 600 });
+  return true;
+}
+
+/** Bild für Bild: Kamera direkt auf die gleitende Position setzen. */
+function kameraAuf() {
+  if (!karte || !F || !F.folgen || ansicht !== 'fahrt' || !(angezeigt || F.pos)) return;
+  // Finger auf der Karte (Zoomen, Drehen) oder weicher Übergang läuft: nicht dazwischenfunken –
+  // jumpTo würde die Geste von MapLibre abbrechen
+  if (finger.size || performance.now() < weichBis) return;
+  karte.jumpTo(kameraZiel());
+}
+
+/** Beim Umschalten (3D/2D, Zentrieren, Einblenden): weich zur Folge-Ansicht übergehen. */
+function folgeKamera(sofort = false, dauer = 700) {
+  if (!karte || !F || !(angezeigt || F.pos) || !F.folgen || ansicht !== 'fahrt' || finger.size) return;
+  const d = sofort ? 0 : dauer;
+  weichBis = performance.now() + d;
+  karte.easeTo({ ...kameraZiel(), duration: d });
+}
+
+/** Finger auf der Karte mitzählen; solange einer liegt, gehört die Karte dem Nutzer. */
+const finger = new Set();
+let weichBis = 0;
+function richteFingerEin() {
+  karte.getCanvasContainer().addEventListener('pointerdown', e => finger.add(e.pointerId), true);
+  const weg = e => {
+    if (!finger.delete(e.pointerId) || finger.size) return;
+    if (F && F.folgen) setTimeout(() => folgeKamera(false, 450), 60);   // nach dem Zoomen sanft wieder einfangen
+  };
+  document.addEventListener('pointerup', weg, true);
+  document.addEventListener('pointercancel', weg, true);
+}
+
+/** Fahrtrichtung glätten (GPS springt im Stand); ohne GPS-Richtung die Richtung der Route nehmen. */
+function aktualisiereRichtung(richtung, tempo) {
+  let r = tempo > 1.5 && richtung >= 0 ? richtung : null;
+  if (r == null && F && F.linie && !F.abseits) {
+    const a = F.linie[F.idx], b = F.linie[Math.min(F.idx + 3, F.linie.length - 1)];
+    if (a && b && (a[0] !== b[0] || a[1] !== b[1]) && richtungGlatt == null) {
+      const [ax, ay] = xy(a[0], a[1]), [bx, by] = xy(b[0], b[1]);
+      r = (Math.atan2(bx - ax, by - ay) * 180 / Math.PI + 360) % 360;
+    }
+  }
+  if (r == null) return;
+  if (richtungGlatt == null) { richtungGlatt = r; return; }
+  const diff = ((r - richtungGlatt + 540) % 360) - 180;
+  richtungGlatt = (richtungGlatt + diff * 0.6 + 360) % 360;
+}
+
+
+// ------------------------------------------------------------ Tipp auf die Fahrkarte
+
+let fahrMenueZuletzt = 0;
+
+async function adresseZu(lat, lng) {
+  const q = new URLSearchParams({ key: einst.key, language: tomtomSprache() });
+  const d = await holeJson(`https://api.tomtom.com/search/2/reverseGeocode/${lat.toFixed(6)},${lng.toFixed(6)}.json?${q}`);
+  const a = ((d.addresses || [])[0] || {}).address || {};
+  const strasse = [a.streetName, a.streetNumber].filter(Boolean).join(' ');
+  const ort = a.municipality || a.municipalitySubdivision || '';
+  return strasse ? (ort ? `${strasse}, ${ort}` : strasse) : (a.freeformAddress || null);
+}
+
+// ------------------------------------------------------------ Anker per Finger auf der Route
+// Route 1 s halten (Ring + Vibration), ziehen, loslassen: Anker in genau diesem Abschnitt der Route.
+
+function zeigeRing(x, y) {
+  const r = document.createElement('div');
+  r.className = 'ring';
+  r.innerHTML = '<span></span><span></span><span></span><b></b>';
+  r.style.transform = `translate(${x}px, ${y}px)`;
+  document.body.appendChild(r);
+  return r;
+}
+
+/** Index des Abschnitts (zwischen zwei Routenpunkten), in dem ein Punkt der Routenlinie liegt. */
+function abschnittBei(ll) {
+  const [x, y] = xy(ll.lat, ll.lng);
+  const n = naechster(x, y, F.xy, 0, F.xy.length - 1);
+  const off = versatz(n);
+  let j = 0;
+  while (j < F.punktOff.length - 2 && F.punktOff[j + 1] <= off) j++;
+  return j;
+}
+
+// Zielen mit dem Finger: die Nadel steht ein Stück ÜBER dem Finger, der Infokasten rechts daneben –
+// so verdeckt der Finger nicht, wohin man zielt. Gewählt wird die Spitze der Nadel.
+const ZIEL_HOCH = 70;   // Nadelspitze über dem Berührpunkt: rund 30 px über der Fingerkuppe – überall gleich
+function zielAnzeige(hoch = ZIEL_HOCH) {
+  const el = document.createElement('div');
+  el.className = 'fingernadel';
+  el.innerHTML = '<svg viewBox="0 0 28 38" aria-hidden="true"><path d="M14 37 C14 37 2 22 2 13.5 A12 12 0 0 1 26 13.5 C26 22 14 37 14 37 Z" fill="#e6007a" stroke="#fff" stroke-width="2.5"/><circle cx="14" cy="13.5" r="4.2" fill="#fff"/></svg>';
+  const pin = new maplibregl.Marker({ element: el, anchor: 'bottom' });
+  const info = document.createElement('div');
+  info.className = 'zielinfo';
+  info.hidden = true;
+  $('#fahrt').appendChild(info);          // gehört zur Karte: wandert mit ihr aus dem Bild
+  let dran = false, x = 0, y = 0;
+  // Finger bzw. Nadel nahe am Bildrand: die Karte schiebt sich von selbst in diese Richtung weiter (je näher, desto schneller)
+  let letzteE = null, schubAn = false;
+  const RAND = 70, TEMPO = 10;
+  const schub = () => {
+    if (!schubAn) return;
+    if (letzteE && dran && finger.size <= 1) {
+      const r = karte.getContainer().getBoundingClientRect(), kopf = $('#kopf').getBoundingClientRect();
+      const oben = Math.max(0, kopf.height > 4 ? kopf.bottom - r.top : 0);          // oben zählt die Kante unter den Kästen
+      const fx = letzteE.clientX - r.left, fy = letzteE.clientY - r.top;
+      const kraft = d => Math.min(1, Math.max(0, (RAND - d) / RAND));
+      const dx = kraft(r.width - fx) - kraft(fx), dy = kraft(r.height - fy) - kraft(fy - hoch - oben);
+      if (dx || dy) {
+        karte.panBy([dx * TEMPO, dy * TEMPO], { duration: 0 });
+        if (Z.beiSchub) Z.beiSchub(letzteE); else Z.setze(letzteE);
+      }
+    }
+    requestAnimationFrame(schub);
+  };
+  const Z = {
+    info,
+    punkt(e) {
+      const r = karte.getContainer().getBoundingClientRect();
+      return karte.unproject([e.clientX - r.left, e.clientY - r.top - hoch]);
+    },
+    setze(e) {
+      const ll = Z.punkt(e);
+      pin.setLngLat(ll);
+      if (!dran) { pin.addTo(karte); dran = true; }
+      letzteE = e;
+      if (!schubAn) { schubAn = true; requestAnimationFrame(schub); }
+      x = e.clientX; y = e.clientY - hoch;
+      Z.lege();
+      return ll;
+    },
+    /** Kasten wieder an die Nadel legen – wenn sich das Bild geändert hat (Tastatur zu, Handy gedreht). */
+    neuLegen() {
+      if (!dran) return;
+      const ll = pin.getLngLat(), q = karte.project(ll), r = karte.getContainer().getBoundingClientRect();
+      x = r.left + q.x; y = r.top + q.y;
+      Z.lege();
+    },
+    /** Nadel ohne Finger auf einen Ort setzen (Suchtreffer). */
+    setzeOrt(ll) {
+      pin.setLngLat([ll.lng, ll.lat]);
+      if (!dran) { pin.addTo(karte); dran = true; }
+      const q = karte.project([ll.lng, ll.lat]), r = karte.getContainer().getBoundingClientRect();
+      x = r.left + q.x; y = r.top + q.y;
+      Z.lege();
+    },
+    /** Kasten rechts neben den Nadelkopf legen, am rechten Rand links daneben, nie aus dem Bild. */
+    lege() {
+      const w = info.offsetWidth, h = info.offsetHeight;
+      let links, oben = y - 18 - h / 2;                        // neben dem Nadelkopf
+      if (x + 24 + w <= innerWidth - 8) links = x + 24;        // rechts daneben
+      else if (x - 24 - w >= 8) links = x - 24 - w;            // kein Platz: links daneben
+      else {                                                   // auch das nicht: über die Nadel
+        links = x - w / 2;
+        oben = y - 46 - h;
+        if (oben < 8) oben = y + 10;                           // ganz oben: unter die Spitze
+      }
+      links = Math.max(8, Math.min(links, innerWidth - w - 8));
+      oben = Math.max(8, Math.min(oben, innerHeight - h - 8));
+      info.style.transform = `translate(${links}px, ${oben}px)`;
+    },
+    text(t) { info.textContent = t; info.hidden = !t; Z.lege(); },
+    /** Finger ist oben: nicht mehr von selbst schieben. */
+    halt() { schubAn = false; },
+    weg() { schubAn = false; pin.remove(); info.remove(); },
+  };
+  return Z;
+}
+
+/** Feste Routenlinie (samt Stau) ein- oder ausblenden – während der gestrichelten Vorschau ist sie weg. */
+function zeigeRoute(an) {
+  for (const id of ['route', 'route-rand', 'stau']) {
+    try { if (karte.getLayer(id)) karte.setLayoutProperty(id, 'visibility', an ? 'visible' : 'none'); } catch { /* Stil lädt */ }
+  }
+}
+
+function richteAnkerZiehenEin() {
+  const c = karte.getCanvasContainer();
+  c.addEventListener('pointerdown', ev => {
+    if (!F || !F.linie || zielScharf || zielOffen || ev.button !== 0 || !karte.getLayer('route')) return;
+    if (ev.target.closest && ev.target.closest('.maplibregl-marker')) return;     // Marken ziehen sich selbst
+    const rect = c.getBoundingClientRect();
+    const px = ev.clientX - rect.left, py = ev.clientY - rect.top;
+    const treffer = karte.queryRenderedFeatures([[px - 16, py - 16], [px + 16, py + 16]], { layers: ['route', 'route-rand'] });
+    if (!treffer.length) return;
+    starteZug(ev, { art: 'linie', j: abschnittBei(karte.unproject([px, py])) });
+  });
+}
+
+/** Mit dem Finger ziehen: 1 s halten, dann zeigen Ringe den Griff und die Nadel steht über dem Finger.
+ *  was = { art: 'linie', j } neuer Anker in Abschnitt j · { art: 'punkt', i, loeschbar, stop } Routenpunkt i verschieben
+ *  (Tipp ohne Ziehen: löschen fragen) · { art: 'park' } · { art: 'fav' } · { art: 'leerstart' } */
+function starteZug(ev, was) {
+  if (!F || !karte || zielScharf || zielOffen || ev.button !== 0) return;
+  const id = ev.pointerId, sx = ev.clientX, sy = ev.clientY, fahrt = F, folgte = F.folgen;
+  const mitRoute = (was.art === 'linie' || was.art === 'punkt') && !!F.linie;
+  const P = F.route.punkte, n = P.length;
+  const a = was.art === 'linie' ? was.j : was.i - 1, b = was.art === 'linie' ? was.j + 1 : was.i + 1;
+  const vonP = mitRoute && a >= 0 ? P[a] : null, nachP = mitRoute && b < n ? P[b] : null;
+  const o1 = vonP ? F.punktOff[a] : 0, o2 = nachP ? F.punktOff[b] : (F.gesamt || 0);
+  const altPts = [vonP, was.art === 'punkt' ? P[was.i] : null, nachP].filter(Boolean);
+  let aktiv = false, Z = null, vorbei = false, ring = null, letzte = ev;
+  // Live-Vorschau der neuen Strecke: höchstens alle 0,5 s eine Anfrage, immer nur eine gleichzeitig
+  let vorschauLaeuft = false, vorschauWunsch = null, vorschauZuletzt = 0, basis = null;
+  async function vorschau() {
+    if (!mitRoute || vorschauLaeuft || !vorschauWunsch || vorbei) return;
+    const warte = 500 - (Date.now() - vorschauZuletzt);
+    if (warte > 0) { setTimeout(vorschau, warte); return; }
+    const ll = vorschauWunsch;
+    vorschauWunsch = null;
+    vorschauLaeuft = true;
+    vorschauZuletzt = Date.now();
+    try {
+      const pts = [vonP, { lat: ll.lat, lng: ll.lng }, nachP].filter(Boolean);
+      if (pts.length < 2) return;
+      if (!basis) basis = altPts.length >= 2 ? await tomtom(altPts, false) : { zeit: 0, laenge: 0 };
+      const e = await tomtom(pts, false);
+      if (vorbei) return;
+      // die ganze Route gestrichelt mit dem neuen Abschnitt, die feste Linie solange ausgeblendet
+      const davor = vonP ? F.linie.filter((q, i) => F.kum[i] <= o1 && F.kum[i] >= abgefahren) : [];
+      const danach = nachP ? F.linie.filter((q, i) => F.kum[i] >= o2) : [];
+      setzeDaten('vorschau', linieGeo([...davor, ...e.linie, ...danach]));
+      zeigeRoute(false);
+      const dz = Math.round((e.zeit - basis.zeit) / 60);
+      const diff = dz === 0 ? ' (±0)' : ` (${dz > 0 ? '+' : '−'}${Math.abs(dz)} min)`;
+      Z.text(`${km(F.gesamt + e.laenge - basis.laenge)} · ${dauer((F.zeit || 0) + e.zeit - basis.zeit)}${diff}`);
+    } catch { /* Vorschau ist nur eine Hilfe */ }
+    finally { vorschauLaeuft = false; if (vorschauWunsch) vorschau(); }
+  }
+  const aufraeumen = () => {
+    document.removeEventListener('pointermove', bewege);
+    document.removeEventListener('pointerup', ende);
+    document.removeEventListener('pointercancel', ende);
+    document.removeEventListener('pointerdown', zweiter, true);
+    clearTimeout(timer);
+    if (aktiv) { karte.dragPan.enable(); karte.touchZoomRotate.enable(); }
+    ring?.remove(); Z?.weg();
+    vorbei = true;
+    if (mitRoute) { setzeDaten('vorschau', GEO_LEER); zeigeRoute(true); }
+    if (aktiv && F === fahrt) { F.folgen = folgte; $('#zentrieren').hidden = F.folgen; }
+  };
+  // zweiter Finger = Zoomen oder Drehen: dann wird nichts verschoben – auch nicht, wenn schon gezogen wird
+  const zweiter = e => { if (e.pointerId !== id) aufraeumen(); };
+  // 1 s halten (Ringe + kurzes Vibrieren), erst dann greift der Finger den Punkt bzw. die Linie
+  const timer = setTimeout(() => {
+    if (finger.size > 1) { aufraeumen(); return; }
+    aktiv = true;
+    karte.dragPan.disable();
+    karte.touchZoomRotate.disable();
+    F.folgen = false;
+    ring = zeigeRing(letzte.clientX, letzte.clientY);
+    Z = zielAnzeige();
+    Z.beiSchub = e => { vorschauWunsch = Z.setze(e); vorschau(); };
+    vorschauWunsch = Z.setze(letzte);
+    if (mitRoute) Z.text('…');
+    if (window.Android && Android.vibriere) Android.vibriere(40);
+    vorschau();
+  }, 1000);
+  function bewege(e) {
+    if (e.pointerId !== id) return;
+    letzte = e;
+    if (!aktiv) {   // Finger bewegt, bevor 1 s um ist: normales Verschieben der Karte
+      if (Math.hypot(e.clientX - sx, e.clientY - sy) > 10) aufraeumen();
+      return;
+    }
+    ring.style.transform = `translate(${e.clientX}px, ${e.clientY}px)`;
+    vorschauWunsch = Z.setze(e); vorschau();
+  }
+  function ende(e) {
+    if (e.pointerId !== id) return;
+    const war = aktiv, ll = war ? Z.punkt(e) : null;
+    aufraeumen();
+    if (e.type !== 'pointerup' || F !== fahrt) return;
+    fahrMenueZuletzt = Date.now();
+    if (!war) {                       // Tipp ohne Ziehen
+      if (was.art === 'punkt' && was.loeschbar && confirm(was.stop ? 'Remove this stop?' : 'Remove this anchor?')) loeschePunkt(was.i);
+      else if (was.art === 'punkt' && was.ende && confirm(was.ende === 'start' ? 'Remove the start?' : 'Remove the destination?')) loescheEnde(was.ende);
+      else if (was.art === 'leerstart' && confirm('Remove the start?')) { delete F.route.start; zeigePlan(); }
+      else if (was.art === 'leerziel' && confirm('Remove the destination?')) { delete F.route.ziel; zeigePlan(); }
+      else if (was.art === 'park' && confirm('Remove the parking spot?')) { parken = null; speichere('parken', null); zeigeParken(); }
+      return;
+    }
+    const ort = { lat: ll.lat, lng: ll.lng };
+    if (was.art === 'linie') fuegeAnkerInFahrt(ort, was.j);
+    else if (was.art === 'punkt') verschiebePunkt(was.i, ort);
+    else if (was.art === 'park') parkeHier({ ...ort, name: parken ? parken.name : '' });
+    else if (was.art === 'fav' && favEdit) { favEdit.lat = ort.lat; favEdit.lng = ort.lng; zeigeFavMarke(); zeigeNameOk(); }
+    else if (was.art === 'leerziel') { F.route.ziel = { ...ort, name: F.route.ziel.name }; zeigePlan(); }
+    else if (was.art === 'leerstart') { F.route.start = { ...ort, name: `Map point ${ort.lat.toFixed(5)}, ${ort.lng.toFixed(5)}` }; zeigePlan(); }
+    if (F.folgen) folgeKamera();
+  }
+  document.addEventListener('pointermove', bewege);
+  document.addEventListener('pointerup', ende);
+  document.addEventListener('pointercancel', ende);
+  document.addEventListener('pointerdown', zweiter, true);
+}
+
+/** Punkte-Folge einer gespeicherten Route mit Herkunft (Station, Formpunkt) – wie im Planer. */
+function flacheAus(stationen) {
+  const aus = [];
+  (stationen || []).forEach((s, i) => {
+    if (s.typ === 'baustein') (s.punkte || []).forEach((p, k) => aus.push({ st: i, bau: k }));
+    else if (s.lat != null) aus.push({ st: i });
+    else return;
+    (s.form || []).forEach((f, k) => aus.push({ st: i, form: k }));
+  });
+  return aus;
+}
+
+/** Abschnitt (zwischen zwei Punkten), in dem ein neuer Punkt den kleinsten Umweg ergibt. */
+function besterAbschnitt(pts, ort, nurVorUns) {
+  const d = (p, q) => { const [ax, ay] = xy(p.lat, p.lng), [bx, by] = xy(q.lat, q.lng); return Math.hypot(ax - bx, ay - by); };
+  let best = -1, bestUmweg = Infinity;
+  for (let j = 0; j < pts.length - 1; j++) {
+    if (nurVorUns && F.punktOff && F.punktOff[j + 1] != null && F.punktOff[j + 1] <= F.fortschritt) continue;
+    const u = d(pts[j], ort) + d(ort, pts[j + 1]) - d(pts[j], pts[j + 1]);
+    if (u < bestUmweg) { bestUmweg = u; best = j; }
+  }
+  return best < 0 ? pts.length - 2 : best;
+}
+/** Stationen passend zu den Punkten machen (ältere Routen, Routen mit Bausteinen): Start, Ziel, dazwischen Anker. */
+function sichereStationen(r) {
+  const fl = flacheAus(r.stationen);
+  if (fl.length === r.punkte.length && !(r.stationen || []).some(s => s.typ === 'baustein')) { r.stationen = kopie(r.stationen); return; }
+  const P = r.punkte, alt = r.stationen || [];
+  r.stationen = [station({ ...P[0], name: (alt[0] || {}).name || 'Start' }, P.slice(1, -1).map(q => ({ lat: q.lat, lng: q.lng }))),
+    station({ ...P[P.length - 1], name: (alt[alt.length - 1] || {}).name || 'Destination' })];
+}
+/** Nach einer Änderung an der Route: merken und neu berechnen. Gespeichert wird erst mit ✓ (oder am Ende der Fahrt gefragt). */
+function routeGeaendert(text) {
+  const r = F.route;
+  if (!r.frei) {
+    if (r.id) F.geaendert = true;
+    merkeAktiveFahrt(r, !!r.id);
+  }
+  fahrtStatus(text + ' – recalculating …');
+  zeigeNameOk();
+  ladeGrundroute(F);
+}
+/** Ankerpunkt (stop = false) oder Zwischenstopp in die Route einfügen: in den Abschnitt mit dem kleinsten Umweg. */
+function fuegeAnkerInFahrt(ort, abschnitt = null, stop = false) {
+  const r = F.route;
+  if (r.frei) {
+    // freie Fahrt: zwischen aktueller Position und Ziel
+    const pts = [F.pos || r.punkte[0], ...(r.zwischen || []), r.ziel];
+    const j = abschnitt != null ? Math.min(abschnitt, pts.length - 2) : besterAbschnitt(pts, ort, false);
+    r.zwischen = r.zwischen || [];
+    r.zwischen.splice(j, 0, { lat: ort.lat, lng: ort.lng, ...(stop ? { stop: true, name: ort.name } : {}) });
+  } else {
+    const j = abschnitt != null ? Math.min(abschnitt, r.punkte.length - 2) : besterAbschnitt(r.punkte, ort, true);
+    sichereStationen(r);
+    const q = flacheAus(r.stationen)[j], s = r.stationen[q.st], k = q.form != null ? q.form + 1 : 0;
+    if (stop) r.stationen.splice(q.st + 1, 0, station(ort, s.form.splice(k)));   // Anker dahinter gehören zum neuen Stopp
+    else s.form.splice(k, 0, { lat: ort.lat, lng: ort.lng });
+    r.punkte = r.punkte.slice();
+    r.punkte.splice(j + 1, 0, { lat: ort.lat, lng: ort.lng });
+    // nur der geteilte Abschnitt wird neu berechnet, alle anderen Abschnitte bleiben exakt gleich
+    if (Array.isArray(r.linie) && r.linie.length === r.punkte.length - 2) { r.linie = r.linie.slice(); r.linie.splice(j, 1, null, null); }
+    else r.linie = null;
+  }
+  sprich(stop ? 'Stop added. Recalculating.' : 'Anchor added. Recalculating.');
+  routeGeaendert(stop ? 'Stop added' : 'Anchor added');
+}
+/** Routenpunkt i (Anker, Stopp, Start, Ziel) an eine andere Stelle setzen. */
+function verschiebePunkt(i, ort) {
+  const r = F.route, n = r.punkte.length, ll = { lat: ort.lat, lng: ort.lng };
+  const name = ort.name || `Map point ${ort.lat.toFixed(5)}, ${ort.lng.toFixed(5)}`;
+  let benannt = null;
+  if (r.frei) {
+    if (i === n - 1) { r.ziel = ll; r.name = name; benannt = r; speichere('aktiveFahrt', { typ: 'ziel', name, ...ll }); }
+    else if (i > 0) Object.assign(r.zwischen[i - 1], ll);
+    else return;
+  } else {
+    sichereStationen(r);
+    const q = flacheAus(r.stationen)[i], s = r.stationen[q.st];
+    if (q.form != null) s.form[q.form] = ll;
+    else { Object.assign(s, ll, { name }); benannt = s; }
+    r.punkte = r.punkte.slice();
+    r.punkte[i] = ll;
+    if (Array.isArray(r.linie) && r.linie.length === n - 1) { r.linie = r.linie.slice(); if (i > 0) r.linie[i - 1] = null; if (i < n - 1) r.linie[i] = null; }
+    else r.linie = null;
+  }
+  // Adresse als Namen nachtragen
+  if (benannt && !ort.name) adresseZu(ll.lat, ll.lng).then(a => { if (a && benannt.name === name) { benannt.name = a; if (F && F.route === r && !r.frei) merkeAktiveFahrt(r, !!r.id); } }).catch(() => {});
+  routeGeaendert(i === 0 ? 'Start moved' : i === n - 1 ? 'Destination moved' : 'Point moved');
+}
+/** Anker oder Zwischenstopp i entfernen (Start und Ziel bleiben). */
+function loeschePunkt(i) {
+  const r = F.route, n = r.punkte.length;
+  if (i <= 0 || i >= n - 1) return;
+  if (r.frei) r.zwischen.splice(i - 1, 1);
+  else {
+    sichereStationen(r);
+    const q = flacheAus(r.stationen)[i], s = r.stationen[q.st];
+    if (q.form != null) s.form.splice(q.form, 1);
+    else { r.stationen[q.st - 1].form.push(...(s.form || [])); r.stationen.splice(q.st, 1); }   // seine Anker bleiben
+    r.punkte = r.punkte.slice();
+    r.punkte.splice(i, 1);
+    if (Array.isArray(r.linie) && r.linie.length === n - 1) { r.linie = r.linie.slice(); r.linie.splice(i - 1, 2, null); }
+    else r.linie = null;
+  }
+  routeGeaendert('Point removed');
+}
+
+/** Start oder Ziel entfernen. Gibt es Zwischenstopps, rückt der nächste bzw. letzte Stopp nach. Sonst bleibt bei einer
+ *  noch nicht gespeicherten Route nur der andere Punkt stehen (leere Karte mit Start oder Ziel); eine gespeicherte
+ *  Route braucht beides – dort den Punkt verschieben statt löschen. */
+function loescheEnde(ende) {
+  const r = F.route, n = r.punkte.length;
+  const leereKarte = extra => {
+    planAn = true;
+    speichere('aktiveFahrt', null);
+    beginne({ id: null, name: '', leer: true, frei: true, punkte: [], ...extra });
+    F.folgen = false;
+    $('#zentrieren').hidden = false;
+  };
+  if (r.frei) {
+    if (ende !== 'ziel') return;
+    const zw = r.zwischen || [];
+    let m = -1;
+    zw.forEach((z, k) => { if (z.stop) m = k; });
+    if (m < 0) { leereKarte({}); return; }
+    r.ziel = { lat: zw[m].lat, lng: zw[m].lng };
+    r.name = zw[m].name || r.name;
+    r.zwischen = zw.slice(0, m);
+    speichere('aktiveFahrt', { typ: 'ziel', name: r.name, ...r.ziel });
+    routeGeaendert('Destination removed');
+    return;
+  }
+  sichereStationen(r);
+  const fl = flacheAus(r.stationen), istStation = k => fl[k].form == null && fl[k].bau == null;
+  const ganz = Array.isArray(r.linie) && r.linie.length === n - 1;
+  if (ende === 'start') {
+    let k = 1;
+    while (k < n - 1 && !istStation(k)) k++;
+    if (k === n - 1) {      // kein Stopp: es bliebe nur das Ziel
+      if (r.id) { fahrtStatus('A saved route needs a start – move it instead'); return; }
+      const z = r.stationen[fl[n - 1].st];
+      leereKarte({ ziel: { lat: z.lat, lng: z.lng, name: z.name } });
+      return;
+    }
+    r.stationen.splice(fl[0].st, 1);
+    r.punkte = r.punkte.slice(k);
+    r.linie = ganz ? r.linie.slice(k) : null;
+    routeGeaendert('Start removed');
+  } else {
+    let k = n - 2;
+    while (k > 0 && !istStation(k)) k--;
+    if (k === 0) {          // kein Stopp: es bliebe nur der Start
+      if (r.id) { fahrtStatus('A saved route needs a destination – move it instead'); return; }
+      const a = r.stationen[fl[0].st];
+      leereKarte({ start: { lat: a.lat, lng: a.lng, name: a.name } });
+      return;
+    }
+    r.stationen[fl[k].st].form = [];
+    r.stationen.splice(fl[n - 1].st, 1);
+    r.punkte = r.punkte.slice(0, k + 1);
+    r.linie = ganz ? r.linie.slice(0, k) : null;
+    if (!r.id) r.name = r.stationen[fl[k].st].name || r.name;
+    routeGeaendert('Destination removed');
+  }
+}
+
+// Routenpunkte auf der Karte: Anker als kleine weiße Punkte, Start/Stopps/Ziel als Buchstaben – alle mit dem Finger ziehbar
+let punktMarken = [];
+const buchstabe = i => String.fromCharCode(65 + (i % 26));
+function zeigePunktMarken() {
+  punktMarken.forEach(m => m.remove());
+  punktMarken = [];
+  if (!karte || !F) return;
+  const r = F.route, P = r.punkte || [], n = P.length;
+  const marke = (p, text, klasse, zug, name) => {
+    const el = document.createElement('div');
+    el.className = klasse;
+    el.innerHTML = text ? `<b>${text}</b>` : '<i></i>';
+    haengeNamenAn(el, name);
+    if (zug) el.addEventListener('pointerdown', ev => starteZug(ev, zug));
+    el.addEventListener('click', ev => ev.stopPropagation());
+    punktMarken.push(new maplibregl.Marker({ element: el }).setLngLat([p.lng, p.lat]).addTo(karte));
+  };
+  if (r.leer) {
+    if (r.start) marke(r.start, 'A', 'buchstabe start', { art: 'leerstart' }, r.start.name);
+    if (r.ziel) marke(r.ziel, 'B', 'buchstabe ziel', { art: 'leerziel' }, r.ziel.name || r.name);
+    return;
+  }
+  // freie Fahrt, Strecke noch nicht berechnet (z. B. kein GPS): das Ziel trotzdem schon zeigen
+  if (!F.linie && r.frei && r.ziel) { marke(r.ziel, 'B', 'buchstabe ziel', null, r.ziel.name || r.name); return; }
+  if (!F.linie || n < 2) return;
+  const fl = r.frei ? null : flacheAus(r.stationen), passt = fl && fl.length === n;
+  let b = 1;
+  // Name des Punkts: aus der Station (feste Route) bzw. aus Ziel/Zwischenstopp (freie Fahrt)
+  const nameVon = i => {
+    if (passt && fl[i].form == null && fl[i].bau == null) { const st = r.stationen[fl[i].st]; if (st && st.name) return st.name; }
+    if (r.frei) return i === n - 1 ? (r.ziel && r.ziel.name) || r.name : ((r.zwischen || [])[i - 1] || {}).name;
+    return P[i].name;
+  };
+  P.forEach((p, i) => {
+    if (i === 0) { if (!r.frei) marke(p, 'A', 'buchstabe start', { art: 'punkt', i, ende: 'start' }, nameVon(i)); return; }
+    if (i === n - 1) { marke(p, buchstabe(passt ? fl[i].st : b), 'buchstabe ziel', { art: 'punkt', i, ende: 'ziel' }, nameVon(i)); return; }
+    const stop = r.frei ? !!r.zwischen[i - 1].stop : passt && fl[i].form == null && fl[i].bau == null;
+    if (stop) marke(p, buchstabe(passt ? fl[i].st : b++), 'buchstabe stopp', { art: 'punkt', i, loeschbar: true, stop: true }, nameVon(i));
+    else marke(p, '', 'ankerpunkt', { art: 'punkt', i, loeschbar: true });
+  });
+}
+
+// ------------------------------------------------------------ Fahrt
+
+// Feste Strecke: Jede Route trägt ihre exakte Linie in Abschnitten (route.linie[i] = Straßen zwischen
+// punkte[i] und punkte[i+1]). Gefahren wird genau diese Linie. Berechnet wird ein Abschnitt nur, wenn er
+// fehlt (neuer Anker, ältere Route ohne Linie) – danach bleibt er fest.
+const linieGueltig = r => Array.isArray(r.linie) && r.punkte && r.linie.length === r.punkte.length - 1 &&
+  r.linie.every(l => l && l.length >= 2);
+const rundeLinie = legs => legs.map(leg => leg.map(q => [+q[0].toFixed(5), +q[1].toFixed(5)]));
+
+async function sichereLinie(route) {
+  const P = route.punkte;
+  if (linieGueltig(route)) return;
+  const komplettNeu = !Array.isArray(route.linie) || route.linie.length !== P.length - 1;
+  if (komplettNeu) {
+    // ältere Route ohne Linie: einmalig ohne Verkehr festschreiben
+    const e = await tomtom(P, false, { verkehr: false });
+    route.linie = rundeLinie(e.legs);
+    // dauerhaft zur gespeicherten Route, wenn sie dort unverändert liegt
+    const g = routen.find(x => x.id === route.id);
+    if (g && !g.linie && g.punkte.length === P.length && g.punkte.every((q, i) => q.lat === P[i].lat && q.lng === P[i].lng)) {
+      g.linie = route.linie;
+      g.geaendert = new Date().toISOString();
+      speichere('routen', routen);
+    }
+    return;
+  }
+  // einzelne Abschnitte fehlen (neuer Anker): nur diese berechnen, alle anderen bleiben unverändert
+  for (let i = 0; i < route.linie.length; i++) {
+    if (route.linie[i] && route.linie[i].length >= 2) continue;
+    let j = i;
+    while (j + 1 < route.linie.length && !route.linie[j + 1]) j++;
+    const e = await tomtom(P.slice(i, j + 2), false);
+    rundeLinie(e.legs).forEach((leg, k) => { route.linie[i + k] = leg; });
+    i = j;
+  }
+}
+
+/** Gespeicherte Route fahren (feste Strecke). */
+/** Laufende Fahrt merken (für Neustart der App / Rückkehr aus dem Planer), mit ungespeicherten Änderungen. */
+function merkeAktiveFahrt(route, geaendert) {
+  if (!route.id) {      // geplante, noch nicht gespeicherte Route
+    speichere('aktiveFahrt', { typ: 'entwurf', name: route.name, punkte: route.punkte, stationen: route.stationen, linie: route.linie });
+    return;
+  }
+  speichere('aktiveFahrt', { typ: 'route', id: route.id, name: route.name,
+    ...(geaendert ? { punkte: route.punkte, stationen: route.stationen, linie: route.linie, geaendert: true } : {}) });
+}
+
+/** geaendert = Route weicht von der gespeicherten ab (Anker in der Fahrt, Änderung im Planer ohne Speichern). */
+function starteFahrt(route, geaendert = false) {
+  if (!einst.key) { startStatus('Enter the TomTom key in Settings first.', true); return; }
+  merkeAktiveFahrt(route, geaendert);
+  beginne({ ...route, punkte: route.punkte.slice(), linie: Array.isArray(route.linie) ? route.linie.slice() : null });
+  F.geaendert = geaendert;
+}
+
+/** Änderungen einer Fahrt an einer gespeicherten Route: übernehmen, als neue Route speichern oder verwerfen. */
+/** Eine Abfrage für alle Fälle (✓ im Planungsmodus, Ankunft, Home, Fahrt beenden): „Save“ überschreibt, „Save new“
+ *  speichert daneben (alter Name + " new" bzw. der eingetippte neue Name), „Don't save“ verwirft.
+ *  Liefert 'save' | 'neu' | 'weg' – oder null, wenn nichts gewählt wurde (dann wird später noch einmal gefragt). */
+let frageLaeuft = false;
+async function fragSpeichern(fahrt, nameNeu = null) {
+  if (!fahrt || fahrt.route.frei || !fahrt.route.id || frageLaeuft) return null;
+  const r = fahrt.route, alt = routen.find(x => x.id === r.id);
+  const name = (nameNeu || (alt ? alt.name : r.name)).trim();
+  if (!fahrt.geaendert && !(alt && name !== alt.name)) return null;
+  if (!linieGueltig(r)) { if (F === fahrt) fahrtStatus('Wait until the route is calculated'); return null; }
+  const neuName = freierName(alt && name !== alt.name ? name : (alt ? alt.name : name) + ' new');
+  frageLaeuft = true;
+  const wahl = await waehle(alt ? `Route "${alt.name}" was changed` : 'This route was changed', [
+    ...(alt ? [['save', 'Save', '', name !== alt.name ? `Overwrites the route, new name "${name}"` : 'Overwrites the saved route']] : []),
+    ['neu', 'Save new', '', alt ? `Keeps "${alt.name}" as it is and saves "${neuName}"` : `Saves "${neuName}"`],
+    ['weg', "Don't save", 'gefahr', 'Discards the changes'],
+  ]);
+  frageLaeuft = false;
+  if (!wahl) return null;
+  const melde = t => { if (ansicht === 'home') zeigeStart(); else if (F === fahrt) fahrtStatus(t); };
+  if (wahl === 'weg') {
+    fahrt.geaendert = false;
+    if (F === fahrt) merkeAktiveFahrt(r, false);
+    return wahl;
+  }
+  if (wahl === 'save' && name !== alt.name && routen.some(x => x !== alt && x.name === name)) { melde(`A route named "${name}" already exists`); return null; }
+  const daten = { stationen: kopie(r.stationen), punkte: kopie(r.punkte), linie: r.linie.slice(),
+    laenge_m: F === fahrt && F.gesamt ? Math.round(F.gesamt) : null, geaendert: new Date().toISOString() };
+  if (wahl === 'save') {
+    Object.assign(alt, daten, { name });
+    r.name = name;
+    delete vorab['r:' + r.id];
+  } else {
+    r.id = uid();
+    r.name = neuName;
+    routen.push({ id: r.id, name: neuName, ...daten });
+    if (F === fahrt) setzeMessung(null);
+  }
+  speichere('routen', routen);
+  fahrt.geaendert = false;
+  if (F === fahrt) merkeAktiveFahrt(r, false);
+  vorabStand = 0;
+  melde(wahl === 'save' ? `Route "${r.name}" saved` : `New route "${r.name}" saved`);
+  return wahl;
+}
+
+/** Freie Fahrt zu einem einzelnen Ziel (Suche oder Favorit) ab der aktuellen Position. */
+function fahreZu(ort) {
+  if (!einst.key) { startStatus('Enter the TomTom key in Settings first.', true); return; }
+  merkeZiel(ort);
+  speichere('aktiveFahrt', { typ: 'ziel', name: ort.name, lat: ort.lat, lng: ort.lng });
+  beginne({ id: null, name: ort.name, frei: true, ziel: { lat: ort.lat, lng: ort.lng }, punkte: [] });
+}
+
+// ------------------------------------------------------------ Planen auf der Karte
+// Leere Karte (ohne Route), Start/Ziel per Nadel oder Suche. Nur ein Ziel = freie Fahrt ab der eigenen Position
+// (wird nicht gespeichert). Mit eigenem Start entsteht eine feste Route, die man unter einem Namen speichern kann;
+// ist sie gespeichert, werden alle weiteren Änderungen im Hintergrund gespeichert.
+
+/** Vollbildkarte zeigen: die laufende Fahrt – oder eine leere Karte. */
+function oeffneKarte() {
+  if (F) { zeigeFahrt(); zeigePlan(); }
+  else beginne({ id: null, name: '', leer: true, frei: true, punkte: [] });
+}
+/** Karte still auf eine Stelle setzen (flach, eingenordet) – z. B. den Parkplatz. */
+function zeigeStelle(ort, zoom) {
+  const setze = () => { if (karte) karte.jumpTo({ center: [ort.lng, ort.lat], zoom, pitch: 0, bearing: 0, padding: { top: 0, bottom: 0, left: 0, right: 0 } }); };
+  F.folgen = false;
+  $('#zentrieren').hidden = false;
+  setze();
+  setTimeout(() => { if (F && !F.folgen) setze(); }, SCHIEBEN_MS + 60);
+}
+/** Suchtreffer im Kartenmodus: Karte dorthin, Nadel drauf, Options-Kasten klappt auf. */
+function zeigeOrtAufKarte(o) {
+  if (!F || !karte) return;
+  beendeWahl(false);
+  F.folgen = false;
+  zielFolgteVorher = false;
+  $('#zentrieren').hidden = false;
+  karte.jumpTo({ center: [o.lng, o.lat], zoom: Math.max(karte.getZoom(), 16.5) });
+  const Z = zielAnzeige();
+  Z.setzeOrt(o);
+  zeigePinOptionen(Z, { lat: o.lat, lng: o.lng, name: o.adresse && o.adresse !== o.name ? `${o.name}, ${o.adresse}` : o.name });
+}
+const istEntwurf = r => !!r && !r.id && (r.leer ? !!r.start : !r.frei);
+/** Suchkasten, Namensfeld und Hinweis der Karte auf den Stand bringen. */
+function zeigePlan() {
+  $('#kartensuche').hidden = !planAn || !F;
+  zeigeStatPfeil();
+  zeigeOrte();
+  $('#routeedit').classList.toggle('aktiv', planAn && !!F);
+  if (!F) return;
+  const r = F.route;
+  // Namensfeld: Favorit in Arbeit · gespeicherte Route (umbenennen/ändern) · neue Route mit eigenem Start
+  const fuer = favEdit ? 'f:' + favEdit.f.id : r.id ? 'r:' + r.id : istEntwurf(r) && !r.ohneSpeichern ? 'neu' : null;
+  if (fuer !== namefeldFuer) {
+    namefeldFuer = fuer;
+    $('#namefeld').value = favEdit ? favEdit.f.name : r.id ? r.name : '';
+    $('#namefeld').placeholder = favEdit ? 'Favorite name' : 'Choose route name';
+  }
+  $('#routenname').hidden = !fuer;
+  $('#nameweg').hidden = fuer !== 'neu';
+  zeigeNameOk();
+  // Lupe, solange keine Strecke steht (weder automatisch noch fest) – mit Strecke der Stift
+  const k = $('#routeedit');
+  if (!k.classList.contains('suchen')) { k.classList.add('suchen'); k.innerHTML = LUPE_SVG; k.title = 'Search / plan on the map'; }
+  zeigeHinweis();
+  zeigePunktMarken();
+}
+const LUPE_SVG = '<svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="14" cy="14" r="8" fill="none" stroke="currentColor" stroke-width="3.4"/>' +
+  '<path d="M20.2 20.2 L27 27" stroke="currentColor" stroke-width="3.8" stroke-linecap="round"/></svg>';
+function zeigeHinweis() {
+  if (!F) return;
+  const r = F.route;
+  $('#khinweis').textContent = favEdit ? 'Drag the star – or pick a place and choose "Move here"'
+    : F.linie && !r.leer ? 'Pull the blue line to add anchors'
+    : (r.leer || r.frei) && r.ziel ? (F.pos ? 'Destination is set – you can still set a start' : 'Destination is set – set a start, or wait for GPS')
+    : 'Hold the map for 1 s or use the search box to pick a place';
+}
+const station = (o, form = []) => ({ id: uid(), typ: 'stopp', name: o.name || '', lat: o.lat, lng: o.lng, form });
+/** Feste, noch nicht gespeicherte Route aus Start, Ankern und Ziel. */
+function beginneEntwurf(start, zwischen, ziel) {
+  const nur = q => ({ lat: q.lat, lng: q.lng });
+  planAn = true;
+  const route = { id: null, name: ziel.name || 'Route', stationen: [station(start, zwischen.map(nur)), station(ziel)],
+    punkte: [start, ...zwischen, ziel].map(nur), linie: null };
+  merkeAktiveFahrt(route, false);
+  beginne(route);
+  F.folgen = false;                    // Überblick über die geplante Strecke, nicht zur eigenen Position springen
+  $('#zentrieren').hidden = false;
+}
+const aenderbar = r => !r.frei && !r.leer && (!r.id || planAn);
+function setzeStart(ort) {
+  const r = F.route;
+  if (aenderbar(r)) { r.ohneSpeichern = false; verschiebePunkt(0, ort); return; }
+  if (r.id || r.leer) {
+    // leere Karte – oder eine gespeicherte Route: die bleibt unverändert, es beginnt eine neue
+    planAn = true;
+    if (r.leer && r.ziel) { beginneEntwurf(ort, [], r.ziel); return; }     // Ziel stand schon: Route ist komplett
+    if (r.leer) { r.start = ort; r.ohneSpeichern = false; zeigePlan(); }
+    else { speichere('aktiveFahrt', null); beginne({ id: null, name: '', leer: true, frei: true, punkte: [], start: ort }); F.folgen = false; $('#zentrieren').hidden = false; }
+    fahrtStatus('Start set – now pick a destination');
+  } else beginneEntwurf(ort, r.zwischen || [], { ...r.ziel, name: r.name });
+}
+function setzeZiel(ort) {
+  merkeZiel(ort);
+  const r = F.route;
+  if (r.leer && r.start) beginneEntwurf(r.start, [], ort);
+  else if (r.leer && planAn) {
+    // leere Karte: Strecke ab der eigenen Position (ohne GPS vorerst nur die Marke B). Ein Start kann noch gesetzt werden.
+    fahreZu(ort);
+    F.folgen = false;                  // im Planungsmodus beim Überblick bleiben
+    $('#zentrieren').hidden = false;
+    zeigePlan();
+    fahrtStatus('Destination set');
+  }
+  else if (aenderbar(r)) { if (!r.id) r.name = ort.name; verschiebePunkt(r.punkte.length - 1, ort); }
+  else fahreZu(ort);      // leere Karte, freie Fahrt oder (beim normalen Fahren) gespeicherte Route: neue freie Fahrt
+}
+// Namensfeld: neue Route benennen (✓ speichert, ✕ blendet aus) · gespeicherte Route bzw. Favorit umbenennen/ändern
+// (✓ grau, solange nichts geändert ist; grün bei geändertem Namen oder geänderter Strecke/Lage; kein ✕)
+let namefeldFuer = null;
+function zeigeNameOk() {
+  if (!F) return;
+  const name = $('#namefeld').value.trim(), r = F.route;
+  const bereit = favEdit ? !!name && (name !== favEdit.f.name || favEdit.lat !== favEdit.f.lat || favEdit.lng !== favEdit.f.lng)
+    : r.id ? !!name && (name !== r.name || !!F.geaendert) : !!name;
+  $('#nameok').classList.toggle('bereit', bereit);
+  return bereit;
+}
+/** Namen ohne Doppelte: hängt " new" an, bis er frei ist. */
+const freierName = name => { while (routen.some(x => x.name === name)) name += ' new'; return name; };
+/** ✓ im Planungsmodus bei einer gespeicherten Route. „Don't save“ stellt die gespeicherte Fassung wieder her. */
+async function speichereRouteMitFrage() {
+  const fahrt = F, id = F.route.id;
+  const wahl = await fragSpeichern(F, $('#namefeld').value);
+  if (!wahl || F !== fahrt) return;
+  if (wahl === 'weg') {
+    const alt = routen.find(x => x.id === id);
+    namefeldFuer = null;
+    if (alt) bearbeiteRoute(alt);
+    fahrtStatus('Changes discarded');
+    return;
+  }
+  $('#namefeld').value = F.route.name;
+  $('#namefeld').blur();
+  zeigeMessknopf();
+  zeigeNameOk();
+}
+$('#namefeld').addEventListener('input', zeigeNameOk);
+$('#namefeld').addEventListener('keydown', e => { if (e.key === 'Enter') $('#nameok').click(); });
+$('#nameok').onclick = () => {
+  const name = $('#namefeld').value.trim();
+  if (!F || !name) return;
+  const r = F.route;
+  if (favEdit) {
+    if (!zeigeNameOk()) return;
+    const f = favEdit.f;
+    Object.assign(f, { name, lat: favEdit.lat, lng: favEdit.lng, geaendert: new Date().toISOString() });
+    speichere('favoriten', favoriten);
+    delete vorab['f:' + f.id];
+    vorabStand = 0;
+    $('#namefeld').blur();
+    zeigeNameOk();
+    fahrtStatus(`Favorite "${name}" saved`);
+    return;
+  }
+  if (r.id) { if (zeigeNameOk()) speichereRouteMitFrage(); return; }
+  if (r.leer) { fahrtStatus('Pick a destination first'); return; }
+  if (!linieGueltig(r) || !F.linie) { fahrtStatus('Wait until the route is calculated'); return; }
+  if (routen.some(x => x.name === name)) { fahrtStatus(`A route named "${name}" already exists`); return; }
+  speichereNeueRoute(name);
+};
+/** Geplante Route (eigener Start, noch nicht gespeichert) unter diesem Namen speichern. */
+function speichereNeueRoute(name) {
+  const r = F.route;
+  r.id = uid();
+  r.name = name;
+  routen.push({ id: r.id, name, stationen: kopie(r.stationen), punkte: kopie(r.punkte), linie: r.linie.slice(),
+    laenge_m: Math.round(F.gesamt), geaendert: new Date().toISOString() });
+  speichere('routen', routen);
+  merkeAktiveFahrt(r, false);
+  vorabStand = 0;
+  $('#namefeld').blur();
+  namefeldFuer = null;
+  zeigePlan();
+  zeigeMessknopf();
+  fahrtStatus(`Route "${name}" saved`);
+}
+$('#nameweg').onclick = () => { if (!F) return; F.route.ohneSpeichern = true; $('#namefeld').blur(); zeigePlan(); fahrtStatus('Route is not saved'); };
+
+function beginne(route) {
+  if (F) F.timer.forEach(t => { clearInterval(t); clearTimeout(t); });
+  const alteFahrt = F;
+  if (alteFahrt && alteFahrt.geaendert && alteFahrt.route.id !== route.id) setTimeout(() => fragSpeichern(alteFahrt), 600);
+  zeigeFahrt();
+  beendeWahl(false);
+  zeigeDunkelKnopf();
+  $('#zentrieren').hidden = true;
+  $('#anweisung').hidden = true;
+  $('#statistik').hidden = true;
+  $('#warnung').hidden = true;
+  $('#ankunft').textContent = '--:--';
+  $('#etatab').innerHTML = ''; $('#rest').textContent = route.leer ? 'No route yet' : 'Calculating …';
+  fahrtStatus('');
+  karteEinrichten();
+  F = { route, folgen: true, idx: 0, fortschritt: 0, abseitsZaehler: 0, abseits: false,
+        angesagt: new Set(), pos: posUngefaehr ? null : letztePos, ziel: false, timer: [], rueckwegZeit: 0,
+        startZeit: Date.now() };
+  if (M && M.id !== route.id) setzeMessung(null);     // Messung gehört zu einer anderen Route
+  zeigeMessknopf();
+  zeigePlan();
+  richtungGlatt = null;
+  if (route.leer) {
+    // leere Karte: bei der eigenen Position (oder dem gewählten Start), sonst Stadtmitte
+    const m = route.start || letztePos || IASI;
+    karte.jumpTo({ center: [m.lng, m.lat], zoom: 15, pitch: 0, bearing: 0 });
+    if (F.pos && !route.start) { zeigeIch(F.pos.lat, F.pos.lng, -1); folgeKamera(true); }
+    return;
+  }
+  const sicht = route.frei ? [route.ziel, ...(letztePos ? [letztePos] : [])] : route.punkte;
+  if (sicht.length > 1) {
+    const b = new maplibregl.LngLatBounds();
+    sicht.forEach(p => b.extend([p.lng, p.lat]));
+    karte.fitBounds(b, { padding: 70, pitch: 0, bearing: 0, duration: 0 });
+  } else karte.jumpTo({ center: [sicht[0].lng, sicht[0].lat], zoom: 15 });
+  F.timer.push(setInterval(aktualisiereEta, ETA_INTERVALL_MS));
+  ladeGrundroute(F);
+}
+
+async function ladeGrundroute(fahrt) {
+  if (fahrt.route.leer) return;
+  if (fahrt.route.frei) {
+    if (!fahrt.pos) { $('#etatab').innerHTML = ''; $('#rest').textContent = 'Waiting for GPS …'; fahrt.wartetAufGps = true; return; }
+    fahrt.wartetAufGps = false;
+    fahrt.route.punkte = [fahrt.pos, ...(fahrt.route.zwischen || []), fahrt.route.ziel];
+  }
+  try {
+    let e;
+    if (fahrt.route.frei) e = await tomtom(fahrt.route.punkte, true);
+    else {
+      // feste Route: Linie sicherstellen, dann GENAU diese Linie mit Anweisungen und Verkehr nachrechnen
+      await sichereLinie(fahrt.route);
+      if (F !== fahrt) return;
+      e = await tomtom(null, true, { linie: fahrt.route.linie.flat() });
+    }
+    if (F !== fahrt) return;   // inzwischen beendet
+    uebernehmeGrundroute(e);
+    zeigePlan();
+    zeigeEta(e);
+    zeichneStau(e.linie, e.stau);
+    // nur eigene Zwischenmeldungen („… recalculating …“) wegräumen, Ergebnis-Meldungen stehen lassen
+    if (!F.pos) fahrtStatus(gpsText);
+    else if (/…\s*$|^Waiting/.test(fahrtStatusEn)) fahrtStatus('');
+    if (F.pos && !F.route.frei) aktualisiereEta();
+  } catch (err) {
+    if (F !== fahrt) return;
+    $('#etatab').innerHTML = ''; $('#rest').textContent = 'No route – retrying in 20 s';
+    fahrtStatus(err.message);
+    F.timer.push(setTimeout(() => { if (F === fahrt) ladeGrundroute(fahrt); }, 20000));
+  }
+}
+
+function uebernehmeGrundroute(e) {
+  breite0 = e.linie[0][0];
+  const G = baueFuehrung(e);
+  Object.assign(F, { linie: G.linie, xy: G.xy, kum: G.kum, kumM: G.kumM, gesamt: G.gesamt, anw: G.anw, tempo: G.tempo,
+    idx: 0, fortschritt: 0, angesagt: new Set(), abseits: false, abseitsZaehler: 0, rueck: null });
+  $('#warnung').hidden = true;
+  setzeDaten('rueck', GEO_LEER);
+  // Läuft die Strecke trotzdem durch eine gesperrte Strecke (TomTom fand keinen Weg drumherum)? Dann sagen, statt still
+  // (die letzten Meter an Start/Anker/Ziel zählen nicht – die lassen sich nicht vermeiden)
+  const P = (F.route.punkte || []).filter(Boolean);
+  const durch = meiden.filter(m => rechteckeVon(m).some(r => legSchneidet(G.linie, r) && P.every(q => rechteckAbstandM(r, q) > 80)));
+  if (durch.length) setTimeout(() => fahrtStatus(`No way around ${durch.length === 1 ? 'an avoided stretch' : durch.length + ' avoided stretches'} – the route passes through`), 50);
+
+  // Lage der gespeicherten Routenpunkte entlang der Linie (der Reihe nach suchen)
+  let ab = 0;
+  F.punktOff = F.route.punkte.map(p => {
+    const [x, y] = xy(p.lat, p.lng);
+    const n = naechster(x, y, F.xy, ab, F.xy.length - 1);
+    ab = n.i;
+    return versatz(n);
+  });
+
+  F.zeit = e.zeit;
+  abgefahren = 0;
+  maleAbgefahren(true);
+  if (F.pos) { zeigeIch(F.pos.lat, F.pos.lng, -1); folgeKamera(); }
+}
+
+/** Anfang und Ende von Abschnitt j der Route, so wie gerade gefahren (mit Anschluss ab der Position). */
+function abschnittEnden(j) {
+  const P = F.route.punkte;
+  return [P[j], P[j + 1]];
+}
+
+function zeigeEta(e, frisch = true) {
+  if (frisch) { F.etaStand = new Date(); F.eta = e; F.etaOff = F.fortschritt || 0; }
+  // gemessene mittlere Abweichung dieser Route (für die halbe Stunde des Fahrtbeginns), anteilig für den Rest
+  const zeit = Math.max(0, e.zeit + restKorrektur());
+  const basis = e.zeit === 0 ? Date.now() : F.etaStand.getTime();
+  const plus = s => s >= 60 ? `<span class="stau">+${dauer(s)}</span>` : '';
+  // kompakt: nur das Ziel, wie früher
+  $('#ankunft').textContent = uhr(new Date(basis + zeit * 1000));
+  $('#rest').innerHTML = `${dauer(zeit)} · ${km(e.laenge)}` + (e.verz >= 60 ? `<br><span class="stau">+${dauer(e.verz)} traffic</span>` : '');
+  // ausgeklappt (Tipp auf den Kasten): Tabelle – Ziel, dann alle Stopps voraus, je Name, Ankunft, Dauer, km, Stau
+  const spalten = [{ ...zielInfo(), zeit, laenge: e.laenge, verz: e.verz, ziel: true }];
+  for (const st of stoppsVoraus()) {
+    const t = teilBis(e, F.punktOff[st.i] - (F.etaOff || 0), zeit);
+    if (t) spalten.push({ ...st, ...t });
+  }
+  F.stoppGezeigt = spalten.length > 1 ? spalten[1].i : -1;
+  const tab = $('#etatab'), links = tab.scrollLeft;
+  tab.innerHTML = spalten.map(c => `<div class="spalte${c.ziel ? ' ziel' : ''}">` +
+    `<small><i>${c.buchstabe}</i> <span${c.name ? ' translate="no"' : ''}></span></small>` +
+    `<b>${uhr(new Date(basis + c.zeit * 1000))}</b><span>${dauer(c.zeit)}</span><span>${km(c.laenge)}</span>${plus(c.verz)}</div>`).join('');
+  tab.querySelectorAll('.spalte small > span').forEach((el, k) => { el.textContent = spalten[k].name || (spalten[k].ziel ? 'Destination' : 'Stop'); });
+  tab.scrollLeft = links;
+  zeigeEtaMehr();
+}
+/** Zeit, Länge und Stau vom Stand der letzten Abfrage bis zu einer Stelle d (Länge entlang der Linie) –
+ *  Fahrzeit ohne Stau anteilig nach der Strecke, Stau aus den TomTom-Abschnitten, die davor liegen. */
+function teilBis(e, d, zeit) {
+  if (!(d > 0) || !e.linie || e.linie.length < 2) return null;
+  if (!e.kum) {
+    e.kum = [0];
+    for (let k = 1; k < e.linie.length; k++) {
+      const [ax, ay] = xy(e.linie[k - 1][0], e.linie[k - 1][1]), [bx, by] = xy(e.linie[k][0], e.linie[k][1]);
+      e.kum.push(e.kum[k - 1] + Math.hypot(bx - ax, by - ay));
+    }
+  }
+  const ges = e.kum[e.kum.length - 1];
+  if (!(ges > 0)) return null;
+  const anteil = Math.min(1, d / ges);
+  let verz = 0;
+  for (const s of e.stau || []) {
+    const a = e.kum[Math.min(s.von, e.kum.length - 1)], b = e.kum[Math.min(s.bis, e.kum.length - 1)];
+    if (!s.verz || a >= d) continue;
+    verz += b > a ? s.verz * Math.min(1, (d - a) / (b - a)) : s.verz;
+  }
+  verz = Math.min(verz, e.verz || verz);
+  const ohne = Math.max(0, zeit - (e.verz || 0));
+  return { zeit: Math.min(zeit, ohne * anteil + verz), laenge: e.laenge * anteil, verz };
+}
+/** Buchstabe und Name eines Routenpunkts – so wie auf der Karte. */
+function punktBeschriftung(i) {
+  const r = F.route, P = r.punkte || [], n = P.length;
+  const fl = r.frei ? null : flacheAus(r.stationen || []), passt = fl && fl.length === n;
+  let b = 1, buch = 'B';
+  if (passt) buch = buchstabe(fl[i].st);
+  else { for (let k = 1; k < i; k++) if (istStopp(k)) b++; buch = buchstabe(b); }
+  let name = '';
+  if (passt && fl[i].form == null && fl[i].bau == null) name = (r.stationen[fl[i].st] || {}).name || '';
+  else if (r.frei) name = i === n - 1 ? (r.ziel && r.ziel.name) || r.name : ((r.zwischen || [])[i - 1] || {}).name || '';
+  if (/^Map point -?\d/.test(name) || name === 'Dropped pin') name = '';
+  return { i, buchstabe: buch, name };
+}
+const zielInfo = () => F.punktOff && F.route.punkte && F.route.punkte.length >= 2
+  ? punktBeschriftung(F.route.punkte.length - 1) : { buchstabe: 'B', name: F.route.name || '' };
+/** Alle Zwischenstopps, die noch vor uns liegen. */
+function stoppsVoraus() {
+  if (!F || !F.linie || !F.punktOff || F.route.leer) return [];
+  const aus = [];
+  for (let i = 1; i < F.punktOff.length - 1; i++) if (F.punktOff[i] > (F.fortschritt || 0) + 25 && istStopp(i)) aus.push(punktBeschriftung(i));
+  return aus;
+}
+/** Ist Routenpunkt i ein Zwischenstopp (Buchstabe) – kein bloßer Anker? */
+function istStopp(i) {
+  const r = F.route, n = (r.punkte || []).length;
+  if (i <= 0 || i >= n - 1) return false;
+  if (r.frei) return !!((r.zwischen || [])[i - 1] || {}).stop;
+  const fl = flacheAus(r.stationen || []);
+  return fl.length === n && fl[i].form == null && fl[i].bau == null;
+}
+/** Nächster Zwischenstopp vor uns (Index in den Routenpunkten) oder -1. */
+function naechsterStopp() { const s = stoppsVoraus(); return s.length ? s[0].i : -1; }
+
+// Infokasten: Tipp klappt ihn über die ganze Breite auf (Knöpfe weichen), nach 5 s ohne Berührung oder bei
+// erneutem Tipp wieder kompakt. Passen nicht alle Spalten, blendet die letzte aus, „›“ zeigt: weiter wischen.
+let etaZuTimer = null;
+function etaZuSpaeter() { clearTimeout(etaZuTimer); etaZuTimer = setTimeout(() => klappeEta(false), 5000); }
+function klappeEta(auf) {
+  clearTimeout(etaZuTimer);
+  $('#fahrt').classList.toggle('etabreit', auf);
+  if (auf) { $('#etatab').scrollLeft = 0; etaZuSpaeter(); }
+  requestAnimationFrame(zeigeEtaMehr);
+}
+function zeigeEtaMehr() {
+  const t = $('#etatab'), mehr = $('#fahrt').classList.contains('etabreit') && t.scrollLeft + t.clientWidth < t.scrollWidth - 4;
+  t.classList.toggle('mehr', mehr);
+  $('#etamehr').hidden = !mehr;
+}
+$('#oben').onclick = () => klappeEta(!$('#fahrt').classList.contains('etabreit'));
+// erst nach dem Aufziehen steht die echte Breite fest: dann prüfen, ob alle Spalten passen
+$('#oben').addEventListener('transitionend', e => { if (e.target === $('#oben')) zeigeEtaMehr(); });
+$('#etatab').addEventListener('scroll', () => { zeigeEtaMehr(); etaZuSpaeter(); }, { passive: true });
+$('#oben').addEventListener('pointerdown', () => { if ($('#fahrt').classList.contains('etabreit')) etaZuSpaeter(); });
+
+/** Ankunftszeit + Verkehr ab der aktuellen Position, über die restlichen Routenpunkte. */
+async function aktualisiereEta() {
+  if (!F || !F.linie || F.etaLaeuft) return;
+  const fahrt = F;
+  F.etaLaeuft = true;
+  try {
+    // Zeit und Verkehr für den REST der gefahrenen Linie – nie für eine andere Strecke
+    const startOff = F.fortschritt;
+    const rest = [[punktAuf(startOff).lat, punktAuf(startOff).lng], ...F.linie.slice(F.kum.findIndex(k => k > startOff + 1))];
+    if (rest.length < 2) return;
+    const e = await tomtom(null, false, { linie: rest });
+    if (F !== fahrt) return;
+    zeigeEta(e);
+    zeichneStau(e.linie, e.stau, startOff);
+    if (F.pos) fahrtStatus('');
+  } catch (err) {
+    if (F === fahrt) fahrtStatus(`No connection – ETA from ${F.etaStand ? uhr(F.etaStand) : '–'}`);
+  } finally {
+    fahrt.etaLaeuft = false;
+  }
+}
+
+/** Nächster Punkt der Linie von G über die GANZE Linie – beim Fahren bevorzugt mit passender Fahrtrichtung
+ *  (Gegenrichtung zählt 40 m schlechter). So landet man nach Pause oder Umweg nicht auf einem Stück, das
+ *  zufällig nahe liegt, aber in die andere Richtung führt. */
+function fangeAufLinie(G, x, y, richtung, tempo) {
+  const mitRichtung = tempo > 2 && richtung >= 0;
+  let best = { dist: Infinity, wert: Infinity, i: 0, t: 0 };
+  for (let i = 0; i < G.xy.length - 1; i++) {
+    const [ax, ay] = G.xy[i], [bx, by] = G.xy[i + 1];
+    const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+    let t = l2 ? ((x - ax) * dx + (y - ay) * dy) / l2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    const d = Math.hypot(x - (ax + t * dx), y - (ay + t * dy));
+    if (d > 150) continue;
+    let wert = d;
+    if (mitRichtung && l2) {
+      const w = (Math.atan2(dx, dy) * 180 / Math.PI + 360) % 360;
+      const diff = Math.abs(((w - richtung) % 360 + 540) % 360 - 180);
+      if (diff > 60) wert += 40;
+    }
+    if (wert < best.wert) best = { dist: d, wert, i, t };
+  }
+  return best;
+}
+
+// App im Hintergrund: Android schaltet GPS ab. Danach die Position NICHT aus der alten Lage weiterführen,
+// sondern beim ersten frischen, brauchbaren GPS-Signal direkt neu auf die Linie setzen (ohne Gleiten, ohne „Off route“).
+const NEU_EINORDNEN_MS = 25000;
+window.weaselPause = () => { if (F) F.pauseSeit = Date.now(); };
+window.weaselWieder = () => {
+  if (!F || !F.pauseSeit) return;
+  const lange = Date.now() - F.pauseSeit > 3000;
+  F.pauseSeit = 0;
+  if (lange && F.linie) { F.neuEinordnen = Date.now(); F.abseitsZaehler = 0; }
+};
+
+/** Von Java: neue Position. quelle: 'gps' (genau), 'netz' (WLAN/Mobilfunk), 'alt' (zuletzt bekannt);
+ *  alter: wie viele Sekunden die Messung schon alt ist. */
+window.weaselPosition = (lat, lng, gen, richtung, tempo, quelle = 'gps', alter = 0) => {
+  // nach einer Pause: veraltete oder ungenaue Positionen nicht auf die Karte – das Auto bleibt stehen, bis
+  // ein frisches GPS-Signal da ist (höchstens 25 s, dann wie gewohnt)
+  if (F && F.neuEinordnen) {
+    const frisch = quelle === 'gps' && alter <= 3;
+    if (Date.now() - F.neuEinordnen > NEU_EINORDNEN_MS) F.neuEinordnen = 0;
+    else if (!frisch || (gen > 40 && Date.now() - F.neuEinordnen < 12000)) return;
+  }
+  if (quelle === 'gps' && alter > 10) quelle = 'alt';   // alte GPS-Messung (letzte bekannte) zählt nicht als frisch
+  if (quelle === 'gps') letzteGpsZeit = Date.now();
+  else if (Date.now() - letzteGpsZeit < 10000) return;   // frisches GPS vorhanden: ungenauere Quellen ignorieren
+  const warUngefaehr = !letztePos || posUngefaehr;
+  letztePos = { lat, lng };
+  posUngefaehr = quelle === 'alt';
+  // für den Planer merken („Current location“ als Start neuer Routen)
+  if (warUngefaehr || Date.now() - posGemerkt > 15000) { posGemerkt = Date.now(); speichere('letztePos', { lat, lng, zeit: posGemerkt }); }
+  // Fahrzeiten zu den Favoriten brauchen die Position: bei der ersten bzw. ersten aktuellen neu rechnen
+  if (warUngefaehr && !posUngefaehr) berechneVorab(true);
+  if (!F) return;
+  // Während der Fahrt zählt für die Routenführung nur echtes GPS
+  if (quelle !== 'gps' && F.linie) { F.pos = F.pos || { lat, lng }; zeigeIch(lat, lng, -1); return; }
+  const erste = !F.pos;
+  F.pos = { lat, lng };
+  if (F.wartetAufGps && !F.route.leer) { ladeGrundroute(F); return; }
+  aktualisiereRichtung(richtung, tempo);
+  tempoGlatt = tempoGlatt * 0.75 + Math.max(0, tempo || 0) * 0.25;   // Tempo für den automatischen Zoom
+  const roh = () => zeigeIch(lat, lng, tempo > 1.5 ? richtung : -1);
+  if (!F.linie) { roh(); folgeKamera(); return; }
+
+  const [x, y] = xy(lat, lng);
+  const letzter = F.xy.length - 1;
+  const toleranz = Math.max(ABSEITS_M, Math.min(gen > 0 ? gen : 0, 80));
+  const neu = !!F.neuEinordnen;
+  let n;
+  if (neu || F.abseits) {
+    // nach Pause oder abseits: überall auf der Linie suchen (man kann weit vorn wieder einfädeln)
+    n = fangeAufLinie(F, x, y, richtung, tempo);
+  } else {
+    n = naechster(x, y, F.xy, Math.max(0, F.idx - 5), Math.min(letzter, F.idx + 400));
+    if (n.dist > 60) {
+      const g = fangeAufLinie(F, x, y, richtung, tempo);
+      if (g.dist < n.dist - 15) n = g;
+    }
+  }
+  if (F.neuBerechnung) { roh(); return; }
+  if (neu) {
+    F.neuEinordnen = 0;
+    F.schonBis = Date.now() + 8000;          // kurz nach der Pause noch nicht „Off route“ melden
+    angezeigt = null; letzterFix = 0;        // springen statt aus der alten Lage zu gleiten
+    richtungGlatt = null; tempoGlatt = Math.max(0, tempo || 0);
+    if (n.dist <= toleranz) {
+      F.idx = n.i; F.fortschritt = versatz(n);
+      if (F.abseits) { F.abseits = false; F.rueck = null; $('#warnung').hidden = true; setzeDaten('rueck', GEO_LEER); }
+    }
+    aktualisiereEta();
+  }
+  if (n.dist <= toleranz) { F.idx = n.i; F.fortschritt = versatz(n); }
+
+  // zurück auf der Route? Sofort bei ≤ 25 m, oder zweimal hintereinander ≤ 45 m in Fahrtrichtung
+  if (F.abseits) {
+    const passt = n.dist <= ABSEITS_M && n.wert === n.dist && tempo > 2;   // wert = dist: Richtung stimmt
+    F.wiederZaehler = passt ? (F.wiederZaehler || 0) + 1 : 0;
+    if (n.dist <= ZURUECK_M + (gen > 30 ? 15 : 0) || F.wiederZaehler >= 2) { F.wiederZaehler = 0; zurueckAufRoute(); }
+  }
+  // auf der Route: Pfeil auf die Linie setzen (ruhig), sonst die echte Position zeigen
+  if (n.dist <= toleranz && !F.abseits) { zeigeIchAufRoute(F.fortschritt, tempo); maleStau(); } else roh();
+
+  if (n.dist > toleranz) {
+    if (!(F.schonBis > Date.now())) F.abseitsZaehler++;
+    if (F.abseitsZaehler >= 3 && !F.abseits) verlasseRoute();
+  } else {
+    F.abseitsZaehler = 0;
+  }
+
+  if (F.abseits) {
+    if (F.rueck) {
+      // auf dem Rückweg: wie auf der Route führen; wer auch davon abkommt, bekommt einen neuen Rückweg
+      const R = F.rueck;
+      const nr = naechster(x, y, R.xy, Math.max(0, R.idx - 5), Math.min(R.xy.length - 1, R.idx + 400));
+      if (nr.dist <= toleranz) { R.idx = nr.i; R.fortschritt = versatzIn(R, nr); R.abseitsZaehler = 0; }
+      else R.abseitsZaehler++;
+      if (R.abseitsZaehler >= 3 && Date.now() - F.rueckwegZeit > 8000) berechneRueckweg();
+      else ansagen(R, true);
+    } else if (Date.now() - F.rueckwegZeit > RUECKWEG_INTERVALL_MS) berechneRueckweg();
+  } else {
+    ansagen();
+  }
+
+  // Stopp passiert: rechte Spalte des Infokastens auf den nächsten Stopp umstellen
+  if (F.eta && !F.ziel && F.stoppGezeigt != null && naechsterStopp() !== F.stoppGezeigt) zeigeEta(F.eta, false);
+  if (!F.ziel && !F.abseits && F.gesamt - F.fortschritt < 40) {
+    F.ziel = true;
+    sprich('You have arrived.');
+    zeigeAnweisung(null, 'You have arrived', { art: 'ARRIVE' });
+    speichere('aktiveFahrt', null);
+    if (F.eta) zeigeEta({ ...F.eta, zeit: 0, verz: 0, laenge: 0 }, false);
+    // Messung läuft: am Ziel anhalten und die Statistik zeigen
+    if (M && M.id === F.route.id && !M.pauseSeit) { M.pauseSeit = Date.now(); setzeMessung(M); zeigeMessknopf(); zeigeStatistik(true); }
+    if (F.geaendert) { const fahrt = F; setTimeout(() => fragSpeichern(fahrt), 2500); }
+  }
+
+  if (erste) { fahrtStatus(''); aktualisiereEta(); }
+};
+
+window.weaselGps = s => {
+  gpsText = s === 'suche' ? 'Waiting for GPS …' : s;
+  if (F && !F.pos) fahrtStatus(gpsText);
+};
+
+/** Erlaubte Höchstgeschwindigkeit (km/h) an der aktuellen Stelle von G laut TomTom; null, wenn unbekannt. */
+function tempoBei(G) {
+  if (!G || !G.tempo) return null;
+  const off = G.fortschritt + 5;   // ein paar Meter voraus: neues Schild gilt ab der Schildstelle
+  const t = G.tempo.find(t => off >= t.von && off < t.bis);
+  return t ? t.kmh : null;
+}
+let tempoSchild = null;   // gerade angezeigte Höchstgeschwindigkeit
+
+/** Anweisungsbalken: Pfeil, Entfernung, Straße – und ggf. „then“ mit dem direkt folgenden Manöver.
+ *  Rechts daneben das Tempolimit-Schild, wenn TomTom eins kennt (rot umrandet, innen rot bei Überschreitung). */
+function zeigeAnweisung(meter, text, a, danach) {
+  let el = $('#anweisung');
+  el.hidden = false;
+  el = $('#anwinhalt');   // nur den Inhalt neu schreiben – der Mess-Knopf rechts bleibt stehen
+  el.innerHTML = `<div class="pfeilbox">${a ? pfeilSvg(a) : ''}</div>` +
+    `<div class="atext">${meter != null ? `<div class="abstand">${abstand(meter)}</div>` : ''}<div class="strasse"></div></div>` +
+    (danach ? `<div class="danach"><small>then</small>${pfeilSvg(danach)}</div>` : '') +
+    (tempoSchild && a && a.art !== 'ARRIVE' ? `<div class="tempo${tempoGlatt * 3.6 > tempoSchild + 7 ? ' zuschnell' : ''}" translate="no">${tempoSchild}</div>` : '');
+  el.querySelector('.strasse').textContent = text;
+}
+
+/** Anweisung anzeigen und ansagen – für die Route (G = F) oder den Rückweg zur Route (G = F.rueck). */
+function ansagen(G = F, rueckweg = false) {
+  if (F.ziel) return;
+  tempoSchild = tempoBei(G);
+  const k = G.anw.findIndex(a => a.off > G.fortschritt + 5);
+  if (k < 0) {
+    if (rueckweg) zeigeAnweisung(G.gesamt - G.fortschritt, 'Rejoin your route', { art: 'STRAIGHT' });
+    else zeigeAnweisung(G.gesamt - G.fortschritt, 'Destination', { art: 'ARRIVE' });
+    return;
+  }
+  const a = G.anw[k];
+  const d = Math.max(0, a.off - G.fortschritt - ABBIEGEN_MINUS_M);   // lieber etwas zu früh als zu spät
+  zeigeAnweisung(d, a.strasse || a.text, a);
+  if (d <= ANSAGE_NAH_M) {
+    if (!G.angesagt.has(k + 'n')) { G.angesagt.add(k + 'n'); G.angesagt.add(k + 'f'); sprich(a.text); }
+  } else if (d <= ANSAGE_FERN_M && !G.angesagt.has(k + 'f')) {
+    G.angesagt.add(k + 'f');
+    sprich(`In ${abstandGesprochen(d)}: ${a.text}`);
+  }
+}
+
+function verlasseRoute() {
+  if (F.route.frei) {   // freie Fahrt: keine geplante Strecke, also neu berechnen
+    sprich('Recalculating.');
+    fahrtStatus('Recalculating …');
+    F.abseitsZaehler = 0;
+    F.neuBerechnung = true;
+    const fahrt = F;
+    ladeGrundroute(F).finally(() => { fahrt.neuBerechnung = false; });
+    return;
+  }
+  F.abseits = true;
+  F.rueck = null;
+  $('#warnung').hidden = false;
+  // noch gar nicht auf der Route (woanders losgefahren): zur festen Strecke hinführen
+  const nochNicht = F.fortschritt < 50;
+  $('#warnung').textContent = nochNicht ? 'Follow the orange line to your route' : 'Off route – return to route';
+  sprich(nochNicht ? 'Follow the orange line to your route.' : 'Off route. Follow the orange line back to your route.');
+  berechneRueckweg();
+}
+
+function zurueckAufRoute() {
+  F.abseits = false;
+  F.rueck = null;
+  $('#warnung').hidden = true;
+  setzeDaten('rueck', GEO_LEER);
+  sprich('Back on route.');
+}
+
+/** Weg zurück auf die Route mit voller Führung: zu einem Punkt ~150 m vor der Stelle, an der die
+ *  Route verlassen wurde. Die geplante Route selbst bleibt unverändert. */
+async function berechneRueckweg() {
+  if (!F.pos || F.rueckLaeuft) return;
+  F.rueckwegZeit = Date.now();
+  F.rueckLaeuft = true;
+  const fahrt = F;
+  // Ziel auf der festen Linie: ein Stück hinter der Stelle, an der man sie verlassen hat – oder, wenn man
+  // noch gar nicht auf ihr war, hinter dem Punkt der Linie, der der aktuellen Position am nächsten liegt
+  let abOff = F.fortschritt;
+  if (F.fortschritt < 50) {
+    const [x, y] = xy(F.pos.lat, F.pos.lng);
+    abOff = versatz(naechster(x, y, F.xy, 0, F.xy.length - 1));
+  }
+  const zielOff = Math.min(abOff + 150, F.gesamt);
+  let i = F.kum.findIndex(k => k >= zielOff);
+  if (i < 0) i = F.linie.length - 1;
+  const ziel = { lat: F.linie[i][0], lng: F.linie[i][1] };
+  try {
+    const e = await tomtom([F.pos, ziel], true);
+    if (F !== fahrt || !F.abseits) return;
+    F.rueck = baueFuehrung(e);
+    setzeDaten('rueck', linieGeo(e.linie));
+    ansagen(F.rueck, true);
+  } catch { /* nächster Versuch beim nächsten GPS-Signal bzw. Intervall */ }
+  finally { fahrt.rueckLaeuft = false; }
+}
+
+function beendeFahrt() {
+  const fahrt = F;
+  if (F) F.timer.forEach(t => { clearInterval(t); clearTimeout(t); });
+  F = null;
+  speichere('aktiveFahrt', null);
+  setzeMessung(null);
+  $('#statistik').hidden = true;
+  $('#kartensuche').hidden = true;
+  planAn = false;
+  zeigeStart();
+  if (fahrt && fahrt.geaendert) fragSpeichern(fahrt);
+}
+
+/** Laufende Fahrt wieder anzeigen – oder nach Rückkehr aus dem Planer neu starten. */
+function zurFahrt() {
+  if (F) { zeigeFahrt(); return; }
+  const a = lade('aktiveFahrt', null);
+  if (!a) { zeigeStart(); return; }
+  if (a.typ === 'entwurf' && a.punkte && a.punkte.length >= 2) {
+    planAn = true;
+    beginne({ id: null, name: a.name, stationen: a.stationen, punkte: a.punkte, linie: a.linie || null });
+  } else if (a.typ === 'route') {
+    const r = routen.find(x => x.id === a.id);
+    if (r && a.geaendert && a.punkte && a.punkte.length >= 2) starteFahrt({ ...r, punkte: a.punkte, stationen: a.stationen, linie: a.linie || null }, true);
+    else if (r) starteFahrt(r);
+    else { speichere('aktiveFahrt', null); zeigeStart(); }
+  } else {
+    fahreZu(a);
+  }
+}
+
+// ------------------------------------------------------------ Echte Fahrzeit messen (▶ / ❚❚ im Abbiegebalken)
+// ▶ startet die Messung, ❚❚ hält sie an und zeigt die Statistik, ▶ lässt sie weiterlaufen.
+// „Apply“ speichert die Abweichung zur Vorhersage als neuen Wert – getrennt nach der halben Stunde,
+// in der die Messung begann. Angezeigte Fahrzeiten dieser Route rechnen den MITTELWERT der Werte ein.
+
+let M = lade('messung', null);   // { id, start, pause, pauseSeit, prognose (TomTom, s), gezeigt (s), slot }
+if (M && !lade('aktiveFahrt', null)) M = null;
+function setzeMessung(m) { M = m; speichere('messung', m); }
+
+const slotVon = t => { const d = new Date(t); return `${String(d.getHours()).padStart(2, '0')}:${d.getMinutes() < 30 ? '00' : '30'}`; };
+const mittel = a => a.reduce((x, y) => x + y, 0) / a.length;
+/** Mittlere gemessene Abweichung (Sekunden) einer Route für die halbe Stunde von „zeit“; 0 ohne Messwerte. */
+function korrektur(routeId, zeit = Date.now()) {
+  const w = (fahrzeiten[routeId] || {})[slotVon(zeit)];
+  return w && w.length ? mittel(w.map(wertS)) : 0;
+}
+/** Korrektur für den Rest der laufenden Fahrt: anteilig nach der noch offenen Strecke. */
+function restKorrektur() {
+  if (!F || F.route.frei || !F.route.id || F.ziel) return 0;
+  const anteil = F.gesamt ? Math.max(0, 1 - F.fortschritt / F.gesamt) : 1;
+  return korrektur(F.route.id, F.startZeit) * anteil;
+}
+/** Restzeit laut TomTom in Sekunden, seit der letzten Abfrage heruntergezählt. */
+const restRoh = () => !F || !F.eta ? null : F.ziel ? 0 : Math.max(0, F.eta.zeit - (Date.now() - F.etaStand.getTime()) / 1000);
+const messMs = () => M ? (M.pauseSeit || Date.now()) - M.start - M.pause : 0;
+const minuten = s => { const m = Math.round(s / 60); return `${m > 0 ? '+' : m < 0 ? '−' : '±'}${Math.abs(m)} min`; };
+
+const MESS_SVG = { start: '<svg viewBox="0 0 24 24"><path d="M7 4.5 L20 12 L7 19.5 Z" fill="currentColor"/></svg>',
+  pause: '<svg viewBox="0 0 24 24"><rect x="5.5" y="4.5" width="4.5" height="15" rx="1" fill="currentColor"/><rect x="14" y="4.5" width="4.5" height="15" rx="1" fill="currentColor"/></svg>' };
+function zeigeMessknopf() {
+  const k = $('#messknopf');
+  k.hidden = !F || !!F.route.frei || !F.route.id;      // nur für gespeicherte Routen
+  const laeuft = M && !M.pauseSeit;
+  k.innerHTML = laeuft ? MESS_SVG.pause : MESS_SVG.start;
+  k.classList.toggle('laeuft', !!laeuft);
+  k.title = laeuft ? 'Pause the timer and show the statistics' : M ? 'Resume the timer' : 'Measure the real driving time';
+  zeigeStatPfeil();
+}
+/** Klammer nach unten im Abbiegebalken: klappt die Suchbox („Where to weasel?“) darunter auf – läuft eine
+ *  Messung, zusätzlich die Statistik. Sichtbar, solange davon noch etwas zu ist. */
+const messungAktiv = () => { try { return !!(M && F && M.id === F.route.id); } catch { return false; } };   // M ggf. noch nicht angelegt
+function zeigeStatPfeil() {
+  const sucheZu = $('#kartensuche').hidden, statZu = $('#statistik').hidden;
+  const an = sucheZu || (messungAktiv() && statZu);
+  $('#statauf').hidden = !an;
+  $('#anweisung').classList.toggle('mitpfeil', an);
+}
+function klappeAuf() {
+  if (!F) return;
+  if (!planAn) $('#routeedit').onclick();          // Suchbox öffnen (wie die Lupe)
+  if (messungAktiv()) zeigeStatistik(true);
+  zeigeStatPfeil();
+}
+function klappeZu() {
+  schliesseStatistik();
+  if (planAn) $('#routeedit').onclick();
+  zeigeStatPfeil();
+}
+function schliesseStatistik() {
+  const box = $('#statistik');
+  if (box.hidden) return;
+  box.classList.add('zu');
+  setTimeout(() => { box.hidden = true; box.classList.remove('zu'); zeigeStatPfeil(); }, 170);
+}
+$('#messknopf').onclick = () => {
+  if (!F || F.route.frei) return;
+  const jetzt = Date.now();
+  if (!M || M.id !== F.route.id) {
+    const roh = restRoh();
+    if (roh == null) { fahrtStatus('Wait until the route is calculated'); return; }
+    // später auf der Strecke begonnen: Anteil der noch offenen Strecke merken – die Abweichung wird beim
+    // Speichern auf die ganze Strecke hochgerechnet (Zeitslot = geschätzte Abfahrt am Startpunkt)
+    const anteil = F.gesamt && F.fortschritt > 300 ? Math.max(0.05, 1 - F.fortschritt / F.gesamt) : 1;
+    const abfahrt = anteil < 1 && F.eta ? jetzt - (F.zeit || 0) * (1 - anteil) * 1000 : jetzt;
+    setzeMessung({ id: F.route.id, start: jetzt, pause: 0, pauseSeit: null, prognose: Math.round(roh),
+      gezeigt: Math.round(roh + restKorrektur()), slot: slotVon(abfahrt), anteil });
+  } else if (M.pauseSeit) {            // weiterlaufen lassen
+    M.pause += jetzt - M.pauseSeit;
+    M.pauseSeit = null;
+    setzeMessung(M);
+  } else {                             // anhalten und Statistik zeigen
+    M.pauseSeit = jetzt;
+    setzeMessung(M);
+    zeigeStatistik(true);
+  }
+  zeigeMessknopf();
+  zeigeStatistik();
+};
+
+/** Statistik-Kasten unter dem Abbiegebalken. oeffnen = einblenden; sonst nur auffrischen, wenn er sichtbar ist. */
+function zeigeStatistik(oeffnen = false, hinweis = '') {
+  const box = $('#statistik');
+  if (!F || F.route.frei) { box.hidden = true; return; }
+  if (oeffnen) { box.classList.remove('zu'); box.hidden = false; zeigeStatPfeil(); }
+  if (box.hidden) return;
+  // Kopf: laufende Minuten und Abweichung zur beim Start gezeigten Fahrzeit (bisher + was noch vor uns liegt)
+  if (M) {
+    const rest = restRoh() || 0;
+    $('#statzeit').textContent = `${Math.floor(messMs() / 60000)} min`;
+    $('#statdiff').textContent = `${minuten(messMs() / 1000 + rest - M.gezeigt)} vs. ${fahrzeit(M.gezeigt)} shown at start` +
+      (M.anteil < 1 ? ` · started at ${Math.round((1 - M.anteil) * 100)} %, scaled to the whole route` : '') +
+      (M.pauseSeit ? ' · paused' : '');
+  } else {
+    $('#statzeit').textContent = '– min';
+    $('#statdiff').textContent = hinweis || 'Press ▶ to measure this drive';
+  }
+  $('#statanwenden').disabled = !M;
+  // je halbe Stunde des Starts eine Zeile mit dem Mittelwert
+  const werte = fahrzeiten[F.route.id] || {};
+  const slots = Object.keys(werte).filter(k => werte[k].length).sort();
+  const aktuell = M ? M.slot : slotVon(F.startZeit);
+  const zeilen = slots.map(k => `<div class="zeile${k === aktuell ? ' aktuell' : ''}" data-slot="${k}"><span>${k}</span>` +
+    `<span>${werte[k].length} drive${werte[k].length === 1 ? '' : 's'}</span><b>${minuten(mittel(werte[k].map(wertS)))}</b></div>`).join('');
+  const html = zeilen || '<div class="leerzeile">No values yet for this route</div>';
+  const z = $('#statzeilen');
+  if (z.dataset.html !== html) { z.dataset.html = html; z.innerHTML = html; }
+}
+setInterval(() => { if (F && !$('#statistik').hidden) zeigeStatistik(); }, 5000);
+
+$('#statanwenden').onclick = () => {
+  if (!M || !F) return;
+  // neuer Wert = echte Zeit (bisher + Rest) minus Vorhersage von TomTom; angezeigt wird später der Mittelwert
+  // später begonnen: die Abweichung auf dem gemessenen Teil anteilig auf die ganze Strecke hochrechnen
+  // (höchstens ×4 – auf ganz kurzen Stücken wäre das nur Rauschen)
+  const anteil = M.anteil || 1;
+  const teil = messMs() / 1000 + (restRoh() || 0) - M.prognose;
+  const wert = Math.round(teil / Math.max(0.25, anteil));
+  const w = ((fahrzeiten[M.id] = fahrzeiten[M.id] || {})[M.slot] = (fahrzeiten[M.id][M.slot] || []));
+  w.push({ s: wert, t: M.start, a: Math.round(anteil * 100) / 100 });
+  if (w.length > 30) w.shift();
+  speichere('fahrzeiten', fahrzeiten);
+  const slot = M.slot;
+  setzeMessung(null);
+  zeigeMessknopf();
+  zeigeStatistik(false, `Saved – average for ${slot} is now ${minuten(mittel(w.map(wertS)))}`);
+  if (F.eta) zeigeEta(F.ziel ? { ...F.eta, zeit: 0, verz: 0, laenge: 0 } : F.eta, false);
+  vorabStand = 0;
+};
+// Tipp auf eine Zeile: die Werte dieser halben Stunde verwerfen
+$('#statzeilen').onclick = ev => {
+  const z = ev.target.closest('.zeile');
+  if (!z || !F || !confirm(`Discard the measured values for ${z.dataset.slot}?`)) return;
+  delete (fahrzeiten[F.route.id] || {})[z.dataset.slot];
+  speichere('fahrzeiten', fahrzeiten);
+  zeigeStatistik();
+  if (F.eta && !F.ziel) zeigeEta(F.eta, false);
+};
+// ------------------------------------------------------------ Home: alle Messungen ansehen und einzeln löschen
+const MUELL_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13M10 11v6M14 11v6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+function zeigeMessungen() {
+  const liste = [];
+  for (const [id, slots] of Object.entries(fahrzeiten)) {
+    for (const [slot, werte] of Object.entries(slots || {})) {
+      werte.forEach((v, i) => liste.push({ id, slot, i, s: wertS(v), t: v.t || 0, a: v.a || 1 }));
+    }
+  }
+  const box = $('#messungen');
+  box.hidden = !liste.length;
+  $('#messzahl').textContent = liste.length ? `(${liste.length})` : '';
+  // neueste zuerst, ältere Einträge ohne Datum ans Ende
+  liste.sort((x, y) => y.t - x.t || x.slot.localeCompare(y.slot));
+  const name = id => { const r = routen.find(x => String(x.id) === id); return r ? r.name : null; };
+  const datum = t => t ? new Date(t).toLocaleDateString(SPRACHE === 'en' ? 'en-GB' : SPRACHE, { day: 'numeric', month: 'short' }) : '';
+  const z = $('#messzeilen');
+  z.innerHTML = liste.map(m => `<div class="messzeile" data-id="${m.id}" data-slot="${m.slot}" data-i="${m.i}">` +
+    `<div class="messtext"><b translate="no"></b><small>${datum(m.t) ? datum(m.t) + ' · ' : ''}start ${m.slot}` +
+    `${m.a < 0.98 ? ` · measured ${Math.round(m.a * 100)} %` : ''}</small></div>` +
+    `<span class="messwert">${minuten(m.s)}</span><button class="messweg" title="Delete">${MUELL_SVG}</button></div>`).join('');
+  z.querySelectorAll('.messzeile').forEach((el, k) => {
+    el.querySelector('b').textContent = name(liste[k].id) || 'Deleted route';
+  });
+}
+$('#messzeilen').onclick = ev => {
+  const b = ev.target.closest('.messweg');
+  if (!b) return;
+  const el = b.closest('.messzeile');
+  if (!confirm('Delete this measurement?')) return;
+  const w = (fahrzeiten[el.dataset.id] || {})[el.dataset.slot];
+  if (!w) return;
+  w.splice(Number(el.dataset.i), 1);
+  if (!w.length) delete fahrzeiten[el.dataset.id][el.dataset.slot];
+  if (!Object.keys(fahrzeiten[el.dataset.id]).length) delete fahrzeiten[el.dataset.id];
+  speichere('fahrzeiten', fahrzeiten);
+  vorabStand = 0;
+  zeigeMessungen();
+  zeigeKacheln();
+};
+
+// einklappen: ⌃ unten rechts oder mit dem Finger nach oben wischen
+$('#statzu').onclick = klappeZu;
+// herausziehen: Klammer im Abbiegebalken antippen oder den Balken nach unten wischen
+$('#statauf').onclick = klappeAuf;
+{
+  const a = $('#anweisung');
+  let s = null;
+  a.addEventListener('pointerdown', e => { s = { id: e.pointerId, y: e.clientY }; });
+  const ende = e => {
+    if (!s || e.pointerId !== s.id) return;
+    const dy = e.clientY - s.y;
+    s = null;
+    if (e.type !== 'pointerup') return;
+    if (dy > 28) klappeAuf(); else if (dy < -28) klappeZu();
+  };
+  a.addEventListener('pointerup', ende);
+  a.addEventListener('pointercancel', ende);
+}
+{
+  const box = $('#statistik');
+  let s = null;
+  box.addEventListener('pointerdown', e => { s = { id: e.pointerId, y: e.clientY }; });
+  box.addEventListener('pointermove', e => {
+    if (!s || e.pointerId !== s.id) return;
+    const dy = Math.min(0, e.clientY - s.y);
+    box.style.translate = `0 ${dy}px`;
+    box.style.opacity = Math.max(.3, 1 + dy / 120);
+  });
+  const ende = e => {
+    if (!s || e.pointerId !== s.id) return;
+    const dy = e.clientY - s.y;
+    s = null;
+    box.style.translate = ''; box.style.opacity = '';
+    if (dy < -35 && e.type === 'pointerup') { box.hidden = true; zeigeStatPfeil(); }
+  };
+  box.addEventListener('pointerup', ende);
+  box.addEventListener('pointercancel', ende);
+}
+
+/** Zum Home-Screen; eine an der Strecke geänderte gespeicherte Route fragt dabei nach dem Speichern. */
+async function nachHause() {
+  const fahrt = F;
+  // erst die Abfrage auf der Karte, der Seitenwechsel kommt danach; ohne Antwort (Tipp daneben) bleibt die Karte
+  if (fahrt && fahrt.geaendert && !fahrt.route.frei && fahrt.route.id && linieGueltig(fahrt.route) && !frageLaeuft) {
+    const wahl = await fragSpeichern(fahrt);
+    if (!wahl) return;
+  }
+  // neue Route mit eigenem Start und Ziel, noch nicht gespeichert: Speichern anbieten (einmal).
+  // Eine freie Fahrt ab der aktuellen Position wird nie zum Speichern angeboten.
+  const r = fahrt && fahrt.route;
+  if (r && !r.frei && !r.leer && !r.id && !r.nichtFragen && linieGueltig(r) && fahrt.linie && !frageLaeuft) {
+    const feld = $('#namefeld').value.trim();
+    frageLaeuft = true;
+    const wahl = await waehle('Save this route?', [
+      ['save', 'Save', '', feld ? `as "${freierName(feld)}"` : 'You choose the name next'],
+      ['weg', "Don't save", 'gefahr', 'The route stays on the map until you start something else']]);
+    frageLaeuft = false;
+    if (!wahl || F !== fahrt) return;
+    if (wahl === 'save') {
+      const name = feld || (prompt('Route name:', r.name || '') || '').trim();
+      if (!name) return;
+      speichereNeueRoute(freierName(name));
+    } else r.nichtFragen = true;
+  }
+  zeigeStart();
+}
+$('#zurueck').onclick = nachHause;
+// Vorwärts zur Fahrt; lang drücken beendet sie
+function vorZurKarte() {
+  if (F || lade('aktiveFahrt', null)) { zurFahrt(); return; }
+  if (!einst.key) { startStatus('Enter the TomTom key in Settings first.', true); return; }
+  planAn = true;                      // leere Karte mit Suchkasten, Nadel NICHT vorgewählt
+  oeffneKarte();
+}
+// Home nach links wischen = Karte (wie der Karten-Knopf oben rechts); die Seite zieht dabei etwas mit
+{
+  const s = $('#start');
+  let w = null;
+  s.addEventListener('touchstart', e => {
+    if (e.touches.length !== 1 || ansicht !== 'home' || e.target.closest('input, select, .griff, #menue')) { w = null; return; }
+    w = { x: e.touches[0].clientX, y: e.touches[0].clientY, achse: null };
+  }, { passive: true });
+  s.addEventListener('touchmove', e => {
+    if (!w) return;
+    const dx = e.touches[0].clientX - w.x, dy = e.touches[0].clientY - w.y;
+    if (!w.achse && Math.hypot(dx, dy) > 12) w.achse = Math.abs(dx) > Math.abs(dy) * 1.4 ? 'x' : 'y';
+    if (w.achse === 'x') { s.style.transition = 'none'; s.style.transform = `translateX(${Math.min(0, dx) * 0.5}px)`; }
+    w.dx = dx;
+  }, { passive: true });
+  const ende = () => {
+    if (!w) return;
+    const ok = w.achse === 'x' && w.dx < -70;
+    w = null;
+    s.style.transition = ''; s.style.transform = '';
+    if (ok) vorZurKarte();
+  };
+  s.addEventListener('touchend', ende);
+  s.addEventListener('touchcancel', () => { w = null; s.style.transition = ''; s.style.transform = ''; });
+}
+kachelGesten($('#vor'), {
+  tippen: vorZurKarte,
+  halten: () => { if (F && confirm('End the current drive?')) beendeFahrt(); },
+});
+// Stift: Planungsmodus – Suchkasten und Namensfeld oben auf der Karte ein- und ausblenden
+$('#routeedit').onclick = () => {
+  if (!F) return;
+  planAn = !planAn;
+  if (!planAn) {
+    const fav = !!favEdit;
+    beendeWahl(); beendeFavEdit(); namefeldFuer = null;
+    if (F.linie && !fav) {
+      // Planung zu, Strecke steht: in den Fahrmodus (geneigt, Karte folgt), ohne Speicher-Abfrage
+      fahrModus();
+      F.folgen = true;
+      F.uebersicht = null;
+      F.zoomVersatz = 0;
+      $('#zentrieren').hidden = true;
+      zeigePlan();
+      folgeKamera();
+      return;
+    }
+  }
+  zeigePlan();
+};
+$('#zentrieren').onclick = () => {
+  if (!F) return;
+  const u = F.uebersicht;
+  F.folgen = true;
+  F.uebersicht = null;
+  F.zoomVersatz = 0;                 // Zentrieren stellt auch den automatischen Zoom wieder her
+  $('#zentrieren').hidden = true;
+  // aus dem 2D-Überblick (Tipp auf den Neigungsknopf) zurück: auch die Neigung von vorher wiederherstellen
+  if (u && !ist3D()) { F.zoom = null; einst.kipp = Number(einst.kipp3D) || 60; zeigeKippGriff(); speichere('einstellungen', einst); }
+  folgeKamera();
+};
+// ------------------------------------------------------------ Neigungsregler (unten rechts)
+// Antippen zeigt eine dezente Bahn; ziehen (am Knopf oder auf der Bahn) neigt die Karte live.
+// Ganz unten (29°) = flache 2D-Karte. Um 60° rastet der Regler ein. Nach 2,5 s ohne Berührung verschwindet die Bahn.
+
+let kippTimer = null;
+function zeigeKippGriff() {
+  const t = (kippWert() - KIPP_2D) / (KIPP_MAX - KIPP_2D);
+  $('#kippbahn .griff').style.top = `${(1 - t) * 100}%`;
+}
+function setzeKipp(v) {
+  v = Math.round(Math.min(KIPP_MAX, Math.max(KIPP_2D, v)));
+  if (v >= 58 && v <= 62) v = 60;                              // Einrasten bei der Standard-Neigung
+  if (v === kippWert()) return;
+  const war3D = ist3D(), warRast = kippWert() === 60;
+  einst.kipp = v;
+  zeigeKippGriff();
+  if (v === 60 && !warRast && window.Android && Android.vibriere) Android.vibriere(12);
+  if (!karte || !F) return;
+  if (war3D !== ist3D()) {                                     // Wechsel 2D ↔ 3D: weich umschalten
+    F.zoom = null;
+    if (F.folgen) folgeKamera(false, 450); else karte.easeTo({ pitch: ist3D() ? v : 0, duration: 450 });
+  } else if (F.folgen && (angezeigt || F.pos) && performance.now() >= weichBis) {
+    karte.jumpTo(kameraZiel());
+  } else if (!F.folgen) karte.jumpTo({ pitch: ist3D() ? v : 0 });
+}
+function kippAusblendenSpaeter() {
+  clearTimeout(kippTimer);
+  kippTimer = setTimeout(() => {
+    $('#kippbahn').hidden = true;
+    $('#kipp').classList.remove('aktiv');
+    speichere('einstellungen', einst);
+  }, 2500);
+}
+function schliesseKipp() {
+  clearTimeout(kippTimer);
+  $('#kippbahn').hidden = true;
+  $('#kipp').classList.remove('aktiv');
+  speichere('einstellungen', einst);
+}
+function kippZiehen(ev, absolut) {
+  ev.preventDefault();
+  const el = ev.currentTarget;
+  let gezogen = false;
+  el.setPointerCapture(ev.pointerId);
+  clearTimeout(kippTimer);
+  const zeigeBahn = () => { $('#kippbahn').hidden = false; $('#kipp').classList.add('aktiv'); zeigeKippGriff(); };
+  zeigeBahn();
+  const spur = $('#kippbahn .spur');
+  const sy = ev.clientY, sv = kippWert();
+  const ausY = e => {
+    const r = spur.getBoundingClientRect();
+    if (absolut) return KIPP_2D + (1 - (e.clientY - r.top) / r.height) * (KIPP_MAX - KIPP_2D);
+    return sv + (sy - e.clientY) / (r.height || 210) * (KIPP_MAX - KIPP_2D);     // am Knopf: relativ ziehen
+  };
+  if (absolut) setzeKipp(ausY(ev));
+  const bewege = e => {
+    if (e.pointerId !== ev.pointerId) return;
+    if (Math.abs(e.clientY - sy) > 6 && !gezogen) { gezogen = true; zeigeBahn(); }
+    if (gezogen || absolut) setzeKipp(ausY(e));
+  };
+  const ende = e => {
+    if (e.pointerId !== ev.pointerId) return;
+    el.removeEventListener('pointermove', bewege);
+    el.removeEventListener('pointerup', ende);
+    el.removeEventListener('pointercancel', ende);
+    if (!absolut && !gezogen) {
+      // Tipp auf den Knopf: direkt zur flachen 2D-Karte und wieder zurück zur letzten 3D-Neigung
+      if (e.type === 'pointerup') {
+        if (ist3D()) {
+          // 2D als Überblick: Drehung bleibt, es wird zurückgezoomt, bis die Strecke knapp ins Bild passt
+          einst.kipp3D = kippWert();
+          if (F && F.linie) { einst.kipp = KIPP_2D; zeigeKippGriff(); zeigeUebersicht(); }
+          else setzeKipp(KIPP_2D);
+        } else {
+          const u = F && F.uebersicht;
+          if (F) F.uebersicht = null;
+          if (u && u.folgte) { F.folgen = true; $('#zentrieren').hidden = true; }     // aus dem Überblick zurück zur Fahrt
+          setzeKipp(Number(einst.kipp3D) || 60);
+        }
+      }
+      speichere('einstellungen', einst);
+      kippAusblendenSpaeter();          // Regler bleibt kurz offen, falls man die Neigung noch ziehen will
+      return;
+    }
+    speichere('einstellungen', einst);
+    kippAusblendenSpaeter();
+  };
+  el.addEventListener('pointermove', bewege);
+  el.addEventListener('pointerup', ende);
+  el.addEventListener('pointercancel', ende);
+}
+$('#kipp').addEventListener('pointerdown', e => kippZiehen(e, false));
+$('#kippbahn').addEventListener('pointerdown', e => kippZiehen(e, true));
+
+// ------------------------------------------------------------ Hell / dunkel (nur von Hand): Mond- bzw. Sonnenknopf unten rechts
+const MOND_SVG = '<svg viewBox="0 0 32 32" aria-hidden="true"><path d="M20.5 4.5 A11.5 11.5 0 1 0 27.5 20 A9.5 9.5 0 0 1 20.5 4.5 Z" fill="currentColor"/></svg>';
+const SONNE_SVG = '<svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="6" fill="currentColor"/>' +
+  '<g stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M16 3.5 V7 M16 25 V28.5 M3.5 16 H7 M25 16 H28.5 M7.2 7.2 L9.6 9.6 M22.4 22.4 L24.8 24.8 M7.2 24.8 L9.6 22.4 M22.4 9.6 L24.8 7.2"/></g></svg>';
+function zeigeDunkelKnopf() {
+  // helle Karte: Mond (Tipp = dunkel) · dunkle Karte: Sonne (Tipp = hell)
+  $('#hell').innerHTML = einst.dunkel ? SONNE_SVG : MOND_SVG;
+  $('#hell').title = einst.dunkel ? 'Light map' : 'Dark map';
+  $('#karte').classList.toggle('dunkel', !!einst.dunkel);
+  $('#fahrt').classList.toggle('dunkel', !!einst.dunkel);
+}
+$('#hell').onclick = () => {
+  einst.dunkel = !einst.dunkel;
+  speichere('einstellungen', einst);
+  zeigeDunkelKnopf();
+  if (!karte) return;
+  karteKey = kartenWunsch();
+  karte.setStyle(stilUrl(), { diff: false });
+  karteBereit = new Promise(r => karte.once('style.load', r)).then(ebenenAnlegen);
+};
+zeigeDunkelKnopf();
+
+// ------------------------------------------------------------ Ort auf der Fahrkarte wählen (Nadel-Knopf)
+// Knopf scharf schalten → Finger auf die Karte → Nadel und Adresse stehen über dem Finger, zielen →
+// loslassen → daneben klappen „Anchor“ und „Destination“ aus.
+
+let zielScharf = false, zielOffen = null, zielFolgteVorher = false;
+
+/** Kasten mit dem Finger in beliebiger Richtung wegwischen; ein kurzer Tipp bleibt ein Tipp auf seine Knöpfe. */
+function wegWischbar(box, zu) {
+  let s = null;
+  box.style.touchAction = 'none';
+  box.addEventListener('pointerdown', e => { s = { id: e.pointerId, x: e.clientX, y: e.clientY, weit: false }; box.gewischt = false; });
+  box.addEventListener('pointermove', e => {
+    if (!s || e.pointerId !== s.id) return;
+    const dx = e.clientX - s.x, dy = e.clientY - s.y, d = Math.hypot(dx, dy);
+    if (d > 10 && !s.weit) { s.weit = true; box.gewischt = true; try { box.setPointerCapture(s.id); } catch { /* egal */ } }
+    if (s.weit) { box.style.translate = `${dx}px ${dy}px`; box.style.opacity = Math.max(.25, 1 - d / 170); }
+  });
+  const ende = e => {
+    if (!s || e.pointerId !== s.id) return;
+    const dx = e.clientX - s.x, dy = e.clientY - s.y, d = Math.hypot(dx, dy), war = s.weit;
+    s = null;
+    if (!war) return;
+    if (d > 55 && e.type === 'pointerup') {
+      box.style.transition = 'translate .16s ease-out, opacity .16s ease-out';
+      box.style.translate = `${dx * 2.5}px ${dy * 2.5}px`;
+      box.style.opacity = 0;
+      setTimeout(zu, 160);
+    } else {
+      box.style.transition = 'translate .15s, opacity .15s';
+      box.style.translate = ''; box.style.opacity = '';
+      setTimeout(() => { box.style.transition = ''; }, 160);
+    }
+  };
+  box.addEventListener('pointerup', ende);
+  box.addEventListener('pointercancel', ende);
+}
+
+function schalteZielmodus(an) {
+  if (!karte || !F) return;
+  zielScharf = an;
+  if (!an && zielBricht) zielBricht();
+  if (an) {
+    schliesseZielOptionen(false);
+    zielFolgteVorher = F.folgen;
+    F.folgen = false;                       // Karte steht still, solange man zielt
+    karte.dragPan.disable();
+    // ohne Verschieben gibt MapLibre die Geste an den Browser zurück – der würde das Zielen abbrechen
+    karte.getCanvasContainer().style.touchAction = 'none';
+  } else {
+    karte.dragPan.enable();
+    karte.touchZoomRotate.enable();
+    karte.getCanvasContainer().style.touchAction = '';
+    if (/^Touch the map/.test(fahrtStatusEn)) fahrtStatus('');
+  }
+  zeigeHinweis();
+}
+
+/** Optionen schließen; zurueck = wieder so folgen wie vorher. */
+function schliesseZielOptionen(zurueck = true) {
+  if (zielOffen) { zielOffen.weg(); zielOffen = null; }
+  if (zurueck && F) {
+    F.folgen = zielFolgteVorher;
+    $('#zentrieren').hidden = F.folgen;
+    if (F.folgen) folgeKamera();
+  }
+}
+const beendeWahl = (zurueck = true) => { if (zielScharf) schalteZielmodus(false); schliesseZielOptionen(zurueck); };
+
+/** Options-Kasten an der Nadel: immer zwei Knöpfe nebeneinander. „Anchor“ nur, wenn es eine Route gibt. */
+function zeigePinOptionen(Z, ort) {
+  zielOffen = Z;
+  Z.seit = Date.now();
+  Z.ort = ort;
+  bauePinBox();
+}
+function bauePinBox() {
+  const Z = zielOffen;
+  if (!Z || !F) return;
+  const box = Z.info, mitRoute = !!F.linie && !F.route.leer;
+  box.classList.add('offen');
+  box.innerHTML = '<div class="adr" translate="no"></div><div class="vorschau"></div><div class="knoepfe">' +
+    '<button class="start" data-a="start">◉ Start</button><button class="ziel" data-a="ziel">⚑ Destination</button>' +
+    (mitRoute ? '<button class="anker" data-a="anker">＋ Anchor</button><button class="stopp" data-a="stopp">● Stop</button>' : '') +
+    '<button class="meid" data-a="meid"><i class="ausruf">!</i> Avoid</button><button class="park" data-a="park">P Parking</button>' +
+    `<button class="fav breit" data-a="fav"><i>★</i> ${favEdit ? 'Move favorite here' : 'Favorite'}</button></div>`;
+  box.querySelector('.adr').textContent = Z.ort.name;
+  box.querySelector('.vorschau').textContent = Z.vorschauText || '';
+  box.hidden = false;
+  Z.lege();
+  pinVorschau(Z);
+  box.querySelectorAll('button').forEach(k => k.onclick = () => {
+    const o = Z.ort, a = k.dataset.a;
+    if (a === 'fav') {
+      if (favEdit) { favEdit.lat = o.lat; favEdit.lng = o.lng; zeigeFavMarke(); zeigeNameOk(); schliesseZielOptionen(false); }
+      else if (merkeFavorit(o)) schliesseZielOptionen();
+      return;
+    }
+    schliesseZielOptionen(a !== 'start' && a !== 'ziel');
+    ({ start: setzeStart, ziel: setzeZiel, meid: meideStrasse, park: parkeHier, anker: x => fuegeAnkerInFahrt(x),
+      stopp: x => fuegeAnkerInFahrt(x, null, true) })[a](o);
+  });
+}
+/** Vorhersage im Kasten: mit Route der Umweg über diesen Punkt, ohne Route die Fahrt von hier dorthin. */
+async function pinVorschau(Z) {
+  if (Z.vorschauLaeuft || Z.vorschauText != null) return;
+  Z.vorschauLaeuft = true;
+  const o = Z.ort;
+  let text = '';
+  try {
+    if (F.linie && !F.route.leer) {
+      const P = F.route.punkte, j = besterAbschnitt(P, o, !F.route.frei);
+      const [alt, neu] = await Promise.all([tomtom([P[j], P[j + 1]], false), tomtom([P[j], o, P[j + 1]], false)]);
+      const dk = (neu.laenge - alt.laenge) / 1000;
+      text = `Via this point: ${minuten(neu.zeit - alt.zeit)} · ${dk >= 0 ? '+' : '−'}${Math.abs(dk).toFixed(1)} km`;
+    } else if (letztePos && !posUngefaehr) {
+      const e = await tomtom([letztePos, o], false);
+      text = `From here: ${dauer(e.zeit)} · ${km(e.laenge)}`;
+    }
+  } catch { /* ohne Vorhersage */ }
+  Z.vorschauText = text;
+  Z.vorschauLaeuft = false;
+  const el = zielOffen === Z && Z.info.querySelector('.vorschau');
+  if (el) { el.textContent = text; Z.lege(); }
+}
+
+let zielBricht = null;      // bricht das gerade laufende Zielen ab (zweiter Finger)
+function richteZielEin() {
+  // Tipp daneben oder Karte verschieben schließt die Optionen
+  karte.on('click', () => { if (zielOffen && Date.now() - zielOffen.seit > 400) schliesseZielOptionen(); });
+  karte.on('movestart', e => { if (zielOffen && e.originalEvent) schliesseZielOptionen(); });
+  // Bildgröße ändert sich (Tastatur klappt zu): der offene Kasten bleibt bei seiner Nadel
+  karte.on('resize', () => { if (zielOffen) { zielOffen.neuLegen(); setTimeout(() => zielOffen && zielOffen.neuLegen(), 350); } });
+  window.addEventListener('resize', () => setTimeout(() => { if (karte && ansicht === 'fahrt') { karte.resize(); if (zielOffen) zielOffen.neuLegen(); } }, 120));
+  const c = karte.getCanvasContainer();
+  c.addEventListener('pointerdown', ev => {
+    if (!zielScharf || !F) return;
+    // zweiter Finger = Zoomen oder Drehen: das laufende Zielen abbrechen, keine Nadel, kein Kasten; die Nadel bleibt scharf
+    if (zielBricht) { zielBricht(); return; }
+    if (finger.size > 1) return;
+    ev.preventDefault();
+    starteZielen(ev);
+  });
+  // 1 s auf eine freie Stelle der Karte drücken (nicht auf die Route, nicht auf eine Marke): Nadel wird scharf und zielt sofort
+  c.addEventListener('pointerdown', ev => {
+    if (zielScharf || zielOffen || !F || ev.button !== 0 || finger.size > 1) return;
+    if (ev.target.closest && ev.target.closest('.maplibregl-marker')) return;
+    if (F.linie && karte.getLayer('route')) {
+      const r = c.getBoundingClientRect(), px = ev.clientX - r.left, py = ev.clientY - r.top;
+      if (karte.queryRenderedFeatures([[px - 16, py - 16], [px + 16, py + 16]], { layers: ['route', 'route-rand'] }).length) return;
+    }
+    const id = ev.pointerId, sx = ev.clientX, sy = ev.clientY;
+    let letzte = ev;
+    const weg = () => {
+      clearTimeout(timer);
+      document.removeEventListener('pointermove', bewege);
+      document.removeEventListener('pointerup', ende);
+      document.removeEventListener('pointercancel', ende);
+      document.removeEventListener('pointerdown', zweiter, true);
+    };
+    const bewege = e => { if (e.pointerId !== id) return; letzte = e; if (Math.hypot(e.clientX - sx, e.clientY - sy) > 10) weg(); };
+    const ende = e => { if (e.pointerId === id) weg(); };
+    const zweiter = e => { if (e.pointerId !== id) weg(); };
+    const timer = setTimeout(() => {
+      weg();
+      if (!F || finger.size !== 1 || zielScharf || zielOffen) return;
+      schalteZielmodus(true);
+      starteZielen(letzte);
+    }, 1000);
+    document.addEventListener('pointermove', bewege);
+    document.addEventListener('pointerup', ende);
+    document.addEventListener('pointercancel', ende);
+    document.addEventListener('pointerdown', zweiter, true);
+  });
+  /** Zielen mit diesem Finger: Nadel über dem Finger, beim Loslassen klappt der Options-Kasten auf. */
+  function starteZielen(ev) {
+    const id = ev.pointerId;
+    const Z = zielAnzeige();
+    let ort = null, adrNr = 0, adrTimer = null;
+    const adresse = () => {
+      clearTimeout(adrTimer);
+      adrTimer = setTimeout(async () => {
+        const nr = ++adrNr, ll = ort;
+        try { const n = await adresseZu(ll.lat, ll.lng); if (nr === adrNr && n) { ort.name = n; zeigeText(); } } catch { /* ohne Adresse */ }
+      }, 350);
+    };
+    let fertig = false;
+    const zeigeText = () => { if (!fertig) Z.text(ort.name); else baueOptionen(); };
+    const setze = e => {
+      const ll = Z.setze(e);
+      ort = { lat: ll.lat, lng: ll.lng, name: `Map point ${ll.lat.toFixed(5)}, ${ll.lng.toFixed(5)}` };
+      Z.text('Looking up address …');
+      adresse();
+    };
+    Z.beiSchub = e => setze(e);
+    setze(ev);
+    if (window.Android && Android.vibriere) Android.vibriere(20);
+    const bewege = e => { if (e.pointerId === id) setze(e); };
+    const baueOptionen = () => { Z.ort = ort; bauePinBox(); };
+    const loese = () => {
+      zielBricht = null;
+      document.removeEventListener('pointermove', bewege);
+      document.removeEventListener('pointerup', ende);
+      document.removeEventListener('pointercancel', ende);
+    };
+    zielBricht = () => { loese(); clearTimeout(adrTimer); adrNr++; Z.weg(); };
+    const ende = e => {
+      if (e.pointerId !== id) return;
+      loese();
+      schalteZielmodus(false);
+      if (e.type !== 'pointerup') { Z.weg(); schliesseZielOptionen(); return; }
+      fertig = true;
+      Z.halt();
+      zeigePinOptionen(Z, ort);              // erst beim Loslassen: Optionen ausklappen
+    };
+    document.addEventListener('pointermove', bewege);
+    document.addEventListener('pointerup', ende);
+    document.addEventListener('pointercancel', ende);
+  }
+}
+
+
+/** Android-Zurück-Taste: von der Karte zum Home-Screen (Fahrt läuft weiter). */
+window.weaselZurueck = () => {
+  if (!$('#menue').hidden) { schliesseMenue(null); return true; }
+  if (zielScharf || zielOffen) { beendeWahl(); return true; }
+  if (ansicht !== 'home') { if (ansicht === 'fahrt') nachHause(); else zeigeStart(); return true; }
+  return false;
+};
+
+zeigeStart();
+
+// ------------------------------------------------------------ Suchleiste auf der Karte wegwischen
+// Nach links, rechts oder oben wischen blendet die Leiste aus (Planung zu, Karte bleibt wie sie ist).
+// Lupe bzw. Stift holt sie zurück. In der Trefferliste zählt nur seitliches Wischen (sie rollt senkrecht).
+(() => {
+  const el = $('#kartensuche');
+  el.addEventListener('pointerdown', ev => {
+    if (!ev.isPrimary || ev.target.closest('button')) return;
+    const sx = ev.clientX, sy = ev.clientY, id = ev.pointerId, inListe = !!ev.target.closest('.trefferliste');
+    let achse = null, dx = 0, dy = 0;
+    const bewege = e => {
+      if (e.pointerId !== id) return;
+      dx = e.clientX - sx; dy = e.clientY - sy;
+      if (!achse) {
+        if (Math.hypot(dx, dy) < 14) return;
+        achse = Math.abs(dx) > Math.abs(dy) ? 'x' : (dy < 0 && !inListe ? 'y' : 'nix');
+        if (achse !== 'nix') { el.style.transition = 'none'; if (document.activeElement) document.activeElement.blur(); }
+      }
+      if (achse === 'x') { el.style.transform = `translateX(${dx}px)`; el.style.opacity = Math.max(.25, 1 - Math.abs(dx) / 260); }
+      else if (achse === 'y') { el.style.transform = `translateY(${Math.min(0, dy)}px)`; el.style.opacity = Math.max(.25, 1 + dy / 200); }
+    };
+    const ende = e => {
+      if (e.pointerId !== id) return;
+      document.removeEventListener('pointermove', bewege);
+      document.removeEventListener('pointerup', ende);
+      document.removeEventListener('pointercancel', ende);
+      if (!achse || achse === 'nix') return;
+      const weit = achse === 'x' ? Math.abs(dx) > 70 : dy < -45;
+      const zurueck = () => { el.style.transition = ''; el.style.transform = ''; el.style.opacity = ''; };
+      if (!weit || e.type !== 'pointerup') { el.style.transition = 'transform .18s ease, opacity .18s ease'; el.style.transform = ''; el.style.opacity = ''; setTimeout(zurueck, 200); return; }
+      el.style.transition = 'transform .16s ease, opacity .16s ease';
+      el.style.transform = achse === 'x' ? `translateX(${dx < 0 ? -110 : 110}%)` : 'translateY(-120%)';
+      el.style.opacity = 0;
+      setTimeout(() => {
+        zurueck();
+        if (!F || !planAn) return;
+        planAn = false;
+        beendeWahl(); beendeFavEdit(); namefeldFuer = null;
+        zeigePlan();
+      }, 170);
+    };
+    document.addEventListener('pointermove', bewege);
+    document.addEventListener('pointerup', ende);
+    document.addEventListener('pointercancel', ende);
+  });
+})();

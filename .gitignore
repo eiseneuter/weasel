@@ -1,0 +1,12 @@
+# Geheimes und Persönliches
+config.json
+daten/
+# Build
+weasel/build/
+weasel/app/build/
+weasel/.gradle/
+weasel/local.properties
+*.apk
+__pycache__/
+# Vorschaubilder zeigen echte Orte – nur lokal
+weasel/vorschau/
