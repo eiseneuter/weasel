@@ -350,3 +350,18 @@ Ziel: den Edit-Screen (Planer) schrittweise ersetzen; die PC-App bleibt außen v
 - Die Suchbox „Where to weasel?“ sitzt jetzt unter dem Abbiegebalken. Die Klammer ▾ im Balken ist immer da und öffnet die Suchbox. Läuft eine Messung, öffnet sie zusätzlich die Statistik. Nach unten wischen am Balken öffnet, nach oben wischen schließt. Die Klammer ⌃ in der Statistik schließt beide Boxen.
 - Neuer Einstellungsschalter „Marker labels“ (DE „Marker-Beschriftungen“) (`einst.namen`) blendet Markernamen und Avoid-Notizen aus.
 - Eine Messung gilt erst ab 300 m Strecke als „später gestartet“.
+
+## Runde 59 (08.12.2026)
+- Marken hinter der geneigten Kamera werden ausgeblendet (MapLibre spiegelte sie nach vorn, ein passierter Stopp „folgte“ dem Auto). Passierte Stopps und Anker verschwinden von der Karte; bei festen Routen sind sie im Planungsmodus wieder da.
+- Freie Fahrt: Erreichte Stopps fallen bei einer Neuberechnung weg. Wer höchstens 60 m am nächsten Stopp war und dann abweicht, wird nicht zurückgeführt.
+- Route laden: ohne GPS nach 3 s ab der zuletzt bekannten Position (das erste Signal berichtigt), nach Netzfehlern neuer Versuch nach 2, 4, 8 und dann alle 20 s, Zeitlimit zuerst 10 s. Nur die jüngste Anfrage zählt.
+- Einklappen: Tipp auf den Abbiegebalken (oder dort nach oben wischen) zieht alles ein, was heraushängt. An Suchbox und Statistik selbst fährt nur der jeweilige Kasten ein.
+- „Off route“ ist ein kleiner Hinweis rechts neben dem Zentrierknopf.
+
+## Runde 60 (08.12.2026)
+- Blaue Linie blieb hinter dem Auto stehen: Nach einem freien Zwischenschritt (kurz neben der Linie, Netzortung, Neuberechnung) dauerte das Gleiten zurück länger als der GPS-Takt und wurde nie fertig, das Auto galt nie wieder als „auf der Linie“. Jetzt höchstens 450 ms, die Linie wird sofort abgeschnitten. Auch die orange Linie wird beim Fahren kürzer. Die Karte bekommt neue Liniendaten erst, wenn sie mit den letzten fertig ist (spätestens nach 1,5 s).
+- Eingefrorenes Auto (Ursache nicht nachgestellt, drei Absicherungen): Java fordert GPS nach 10 s Stille neu an (danach seltener), Meldung „No GPS signal“ nach 8 s; bleibt die Bildfolge stehen, wird direkt gezeichnet und die Ansicht geweckt (`weckeAnzeige`); ein verlorenes „Finger weg“ blockiert die Kamera nicht mehr.
+- Abbiegebalken ist der Griff: Tipp öffnet bzw. schließt alles, der Pfeil ist weg. Ohne Anweisung steht dort „Where to weasel?“. Unten im Balken die Straße, auf der man fährt (aus den Kartenkacheln, sonst aus der letzten Anweisung).
+- Hell/dunkel und Zahnrad (Home → Einstellungen) sitzen in der Suchbox. Unten nur noch Home | Zeitkasten | Neigung. Im Zeitkasten links klein „Now“ mit Uhrzeit; ohne Werte klappt er nicht auf.
+- „Nur fahrrelevante Orte“ gilt auch bei offener Suchbox. Gesetzte Symbole erscheinen beim Fahren in 3D erst ab 600 m.
+- Suchlisten: Luftlinie ab hier, „on route“ bei höchstens 150 m neben der noch offenen Strecke.

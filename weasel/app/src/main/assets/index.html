@@ -73,15 +73,15 @@
     <div id="anweisung" hidden>
       <div id="anwinhalt"></div>
       <button id="messknopf" title="Measure the real driving time" hidden></button>
-      <button id="statauf" title="Show the driving time statistics" hidden>
-        <svg viewBox="0 0 24 10" aria-hidden="true"><path d="M4 2 L12 8 L20 2" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      </button>
+      <div id="hierstrasse" translate="no" hidden></div>
     </div>
     <div id="kartensuche" hidden>
       <div class="suchfeldbox">
         <input id="ksuchfeld" type="search" placeholder="Where to weasel?" autocomplete="off" spellcheck="false">
         <button id="ksuchleeren" class="leeren" title="Clear" hidden>✕</button>
         <button id="kparkknopf" class="parkknopf" title="Show the parking spot" hidden>P</button>
+        <button id="hell" class="kartenknopf" title="Dark map"></button>
+        <button id="zueinst" class="kartenknopf" title="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.6 7.6 0 0 0-1.7-1L14.900 3.200h-4l-.4 2.700a7.600 7.600 0 0 0-1.700 1l-2.500-1-2 3.500L6.400 11a7.600 7.600 0 0 0 0 2l-2.100 1.600 2 3.500 2.500-1a7.600 7.600 0 0 0 1.700 1l.4 2.700h4l.4-2.700a7.600 7.600 0 0 0 1.700-1l2.500 1 2-3.500Z M12.900 15.500a3.500 3.500 0 1 1 0-7 3.500 3.500 0 0 1 0 7Z" fill-rule="evenodd"/></svg></button>
       </div>
       <div id="ktreffer" class="trefferliste"></div>
       <div id="routenname" class="suchfeldbox" hidden>
@@ -100,12 +100,12 @@
       </button>
     </div>
   </div>
-  <div id="warnung" hidden>Off route – return to route</div>
+  <div id="warnung" hidden>Off route</div>
   <div class="knopfreihe" id="unten">
     <button id="zurueck" title="Home (drive keeps running)"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M5 15.5 L16 6 L27 15.5 M8.5 13.5 V25.5 H13.5 V19 H18.5 V25.5 H23.5 V13.5" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-    <button id="routeedit" title="Search / plan on the map">✎</button>
   </div>
   <div id="oben" title="Tap: all stops in detail">
+    <div id="jetzt"><small>Now</small><span id="jetztzeit"></span></div>
     <div id="ankunft">--:--</div>
     <div id="rest">Calculating …</div>
     <div id="etatab"></div>
@@ -117,7 +117,6 @@
       <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M9 11 H23 L28 25 H4 Z" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/>
         <path d="M16 13 V22 M11.5 18 H20.5" stroke="currentColor" stroke-width="1.6" opacity=".6"/></svg>
     </button>
-    <button id="hell" title="Dark map"></button>
   </div>
   <div id="kippbahn" hidden><div class="spur"><div class="griff"></div></div></div>
   <div id="fahrtstatus"></div>

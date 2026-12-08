@@ -15,6 +15,9 @@ import android.media.AudioAttributes;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.speech.tts.TextToSpeech;
@@ -197,11 +200,33 @@ public class MainActivity extends Activity implements LocationListener {
         super.onResume();
         js("window.weaselWieder && weaselWieder()");   // Seite: Position nach der Pause neu einordnen
         starteGps();
+        letztesGps = SystemClock.elapsedRealtime();
+        gpsGeduld = 30000;
+        wache.removeCallbacks(gpsWache);
+        wache.postDelayed(gpsWache, 5000);
     }
+
+    // GPS-Wache: Kommen im Vordergrund keine Messungen mehr, GPS neu anfordern (dasselbe, was sonst nur ein
+    // App-Wechsel tat). Nach 10 s Stille, danach immer seltener – in der Tiefgarage soll das GPS in Ruhe suchen.
+    private final Handler wache = new Handler(Looper.getMainLooper());
+    private long letztesGps, gpsGeduld;
+    private final Runnable gpsWache = new Runnable() {
+        @Override
+        public void run() {
+            if (SystemClock.elapsedRealtime() - letztesGps > gpsGeduld) {
+                gpsGeduld = Math.min(gpsGeduld * 2, 120000);
+                letztesGps = SystemClock.elapsedRealtime();
+                lm.removeUpdates(MainActivity.this);
+                fordereGps();
+            }
+            wache.postDelayed(this, 5000);
+        }
+    };
 
     @Override
     protected void onPause() {
         super.onPause();
+        wache.removeCallbacks(gpsWache);
         lm.removeUpdates(this);
         js("window.weaselPause && weaselPause()");
     }
@@ -245,6 +270,10 @@ public class MainActivity extends Activity implements LocationListener {
         }
         if (letzteBekannte != null) sende(letzteBekannte, quelleVon(letzteBekannte, true));
 
+        fordereGps();
+    }
+
+    private void fordereGps() {
         boolean irgendwas = false;
         try {
             lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000, 0, this);
@@ -267,7 +296,7 @@ public class MainActivity extends Activity implements LocationListener {
 
     private void sende(Location l, String quelle) {
         // letzter Wert: Alter der Messung in Sekunden (nach einer Pause kann die letzte bekannte Position veraltet sein)
-        long alter = Math.max(0, (android.os.SystemClock.elapsedRealtimeNanos() - l.getElapsedRealtimeNanos()) / 1000000000L);
+        long alter = Math.max(0, (SystemClock.elapsedRealtimeNanos() - l.getElapsedRealtimeNanos()) / 1000000000L);
         js(String.format(Locale.US, "window.weaselPosition && weaselPosition(%.7f,%.7f,%.1f,%.1f,%.2f,'%s',%d)",
                 l.getLatitude(), l.getLongitude(),
                 l.hasAccuracy() ? l.getAccuracy() : -1f,
@@ -278,6 +307,7 @@ public class MainActivity extends Activity implements LocationListener {
     @Override
     public void onLocationChanged(Location l) {
         letzteBekannte = l;
+        if (LocationManager.GPS_PROVIDER.equals(l.getProvider())) { letztesGps = SystemClock.elapsedRealtime(); gpsGeduld = 10000; }
         sende(l, quelleVon(l, false));
     }
 
@@ -310,6 +340,15 @@ public class MainActivity extends Activity implements LocationListener {
             i.setType("text/plain");
             i.putExtra(Intent.EXTRA_TEXT, text);
             runOnUiThread(() -> startActivity(Intent.createChooser(i, "Share link")));
+        }
+
+        /** Die Seite bekommt keine Bilder mehr: Ansicht kurz aus- und einblenden, wie bei einem App-Wechsel. */
+        @JavascriptInterface
+        public void weckeAnzeige() {
+            runOnUiThread(() -> {
+                web.setVisibility(android.view.View.INVISIBLE);
+                web.post(() -> { web.setVisibility(android.view.View.VISIBLE); web.invalidate(); });
+            });
         }
 
         @JavascriptInterface
