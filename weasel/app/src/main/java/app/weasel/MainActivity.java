@@ -31,6 +31,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.text.InputType;
 import android.webkit.WebChromeClient;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebViewClient;
 import android.webkit.WebSettings;
@@ -145,6 +146,13 @@ public class MainActivity extends Activity implements LocationListener {
 
             // Nach jedem Seitenwechsel (Home ↔ Planer) die zuletzt bekannte Position sofort nachreichen
             @Override
+            public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail d) {
+                // Seiten-Prozess vom System beendet: neu anlegen statt abzustürzen, die Fahrt kommt über ?wieder=1 zurück
+                recreate();
+                return true;
+            }
+
+            @Override
             public void onPageFinished(WebView v, String url) {
                 if (letzteBekannte != null) sende(letzteBekannte, quelleVon(letzteBekannte, true));
             }
@@ -169,7 +177,8 @@ public class MainActivity extends Activity implements LocationListener {
         }
 
         setContentView(web);
-        web.loadUrl("file:///android_asset/index.html");
+        // vom System neu angelegt (im Hintergrund beendet, Bildschirm geändert): die Seite holt die laufende Fahrt zurück
+        web.loadUrl("file:///android_asset/index.html" + (savedInstanceState != null ? "?wieder=1" : ""));
 
         tts = new TextToSpeech(this, status -> {
             if (status == TextToSpeech.SUCCESS) {
@@ -223,9 +232,51 @@ public class MainActivity extends Activity implements LocationListener {
         }
     };
 
+    // ---- GPS-Mitschnitt: jede rohe Messung als Zeile in Android/data/app.weasel/files/gps/JJJJ-MM-TT.csv
+    // (nur auf dem Telefon; Dateien älter als 14 Tage werden gelöscht)
+    private volatile boolean mitschnitt = true;
+    private java.io.Writer mitschnittDatei;
+    private String mitschnittTag = "";
+    private int mitschnittZeilen = 0;
+
+    private void schreibeMitschnitt(Location l) {
+        if (!mitschnitt) return;
+        try {
+            String tag = new java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new java.util.Date());
+            if (mitschnittDatei == null || !tag.equals(mitschnittTag)) {
+                schliesseMitschnitt();
+                java.io.File ordner = new java.io.File(getExternalFilesDir(null), "gps");
+                if (!ordner.isDirectory() && !ordner.mkdirs()) return;
+                java.io.File[] alte = ordner.listFiles();
+                if (alte != null) for (java.io.File f : alte)
+                    if (System.currentTimeMillis() - f.lastModified() > 14L * 86400000L) f.delete();
+                java.io.File datei = new java.io.File(ordner, tag + ".csv");
+                boolean neu = !datei.exists();
+                mitschnittDatei = new java.io.BufferedWriter(new java.io.FileWriter(datei, true));
+                if (neu) mitschnittDatei.write("zeit_ms,alter_ms,quelle,lat,lng,genau_m,richtung,richtung_genau,tempo_ms,tempo_genau\n");
+                mitschnittTag = tag;
+            }
+            long alter = (SystemClock.elapsedRealtimeNanos() - l.getElapsedRealtimeNanos()) / 1000000L;
+            mitschnittDatei.write(String.format(Locale.US, "%d,%d,%s,%.7f,%.7f,%.1f,%.1f,%.1f,%.2f,%.2f\n",
+                    System.currentTimeMillis(), alter, l.getProvider(), l.getLatitude(), l.getLongitude(),
+                    l.hasAccuracy() ? l.getAccuracy() : -1f, l.hasBearing() ? l.getBearing() : -1f,
+                    l.hasBearingAccuracy() ? l.getBearingAccuracyDegrees() : -1f,
+                    l.hasSpeed() ? l.getSpeed() : -1f, l.hasSpeedAccuracy() ? l.getSpeedAccuracyMetersPerSecond() : -1f));
+            if (++mitschnittZeilen % 10 == 0) mitschnittDatei.flush();
+        } catch (Exception e) {
+            schliesseMitschnitt();
+        }
+    }
+
+    private void schliesseMitschnitt() {
+        try { if (mitschnittDatei != null) mitschnittDatei.close(); } catch (Exception ignoriert) { }
+        mitschnittDatei = null;
+    }
+
     @Override
     protected void onPause() {
         super.onPause();
+        schliesseMitschnitt();
         wache.removeCallbacks(gpsWache);
         lm.removeUpdates(this);
         js("window.weaselPause && weaselPause()");
@@ -307,6 +358,7 @@ public class MainActivity extends Activity implements LocationListener {
     @Override
     public void onLocationChanged(Location l) {
         letzteBekannte = l;
+        schreibeMitschnitt(l);
         if (LocationManager.GPS_PROVIDER.equals(l.getProvider())) { letztesGps = SystemClock.elapsedRealtime(); gpsGeduld = 10000; }
         sende(l, quelleVon(l, false));
     }
@@ -349,6 +401,11 @@ public class MainActivity extends Activity implements LocationListener {
                 web.setVisibility(android.view.View.INVISIBLE);
                 web.post(() -> { web.setVisibility(android.view.View.VISIBLE); web.invalidate(); });
             });
+        }
+
+        @JavascriptInterface
+        public void gpsMitschnitt(boolean an) {
+            runOnUiThread(() -> { mitschnitt = an; if (!an) schliesseMitschnitt(); });
         }
 
         @JavascriptInterface

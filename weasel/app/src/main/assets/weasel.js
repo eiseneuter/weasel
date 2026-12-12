@@ -82,7 +82,19 @@ function startStatus(text, fehler = false) {
   el.className = fehler ? 'fehler' : '';
 }
 let fahrtStatusEn = '';           // zuletzt gezeigte Meldung auf Englisch (angezeigt wird sie übersetzt)
-function fahrtStatus(text) { fahrtStatusEn = text || ''; $('#fahrtstatus').textContent = fahrtStatusEn; }
+// Rückmeldungen („Destination set“, „Route saved“ …) verschwinden nach 5 s (lange nach 8 s); stehen bleiben nur
+// Zustände, die noch andauern: kein GPS, keine Verbindung, Warten, laufende Berechnung (endet mit „…“), Zielen
+let fahrtStatusTimer = null;
+const STATUS_BLEIBT = /…\s*$|^No GPS signal|^No connection|^Waiting|^Touch the map|^GPS|^No location|^Location unavailable/;
+function fahrtStatus(text) {
+  fahrtStatusEn = text || '';
+  $('#fahrtstatus').textContent = fahrtStatusEn;
+  clearTimeout(fahrtStatusTimer);
+  if (fahrtStatusEn && !STATUS_BLEIBT.test(fahrtStatusEn)) {
+    const t = fahrtStatusEn;
+    fahrtStatusTimer = setTimeout(() => { if (fahrtStatusEn === t) fahrtStatus(''); }, t.length > 40 ? 8000 : 5000);
+  }
+}
 
 async function holeJson(url, ms = 10000, koerper = null) {
   const c = new AbortController();
@@ -108,7 +120,11 @@ async function tomtom(punkte, mitAnweisungen, opt = {}) {
     routeRepresentation: 'polyline', computeTravelTimeFor: 'all', sectionType: 'traffic',
   });
   // mit Anweisungen (also für die Führung) auch die erlaubte Höchstgeschwindigkeit je Abschnitt holen
+  // Fahrtrichtung am Start: TomTom setzt den Start dann auf die richtige Fahrbahn (kein Wenden am Anfang)
+  if (opt.richtung != null && !opt.linie) q.set('vehicleHeading', String(Math.round(opt.richtung) % 360));
   if (mitAnweisungen) { q.set('instructionsType', 'text'); q.set('language', tomtomSprache()); q.append('sectionType', 'speedLimit'); }
+  // Alternativen (freie Fahrt mit HERE): TomTom liefert bis zu n weitere Strecken, bewertet wird danach
+  if (opt.alternativen && !opt.linie) q.set('maxAlternatives', String(opt.alternativen));
   let orte, koerper = null;
   if (opt.linie) {
     const a = opt.linie[0], z = opt.linie[opt.linie.length - 1];
@@ -131,7 +147,8 @@ async function tomtom(punkte, mitAnweisungen, opt = {}) {
   // Ergebnis durch eine nicht mitgeschickte Sperre, kommt sie nach vorn; hat TomTom verworfen, wird die Sperre rund um
   // Start/Anker/Ziel ausgespart (60, 150, 300 m) und neu gerechnet.
   let d;
-  const sperren = opt.linie ? [] : meideReihenfolge(punkte);
+  // HERE-Sperrungen gelten nur für diese Fahrt – nie für Strecken, die gespeichert werden (opt.hereSperren = false)
+  const sperren = opt.linie ? [] : meideReihenfolge(punkte, opt.hereSperren !== false);
   if (sperren.length) {
     const vorn = new Set(), RADIEN = [0, 60, 150, 300];
     let stufe = 0;
@@ -152,7 +169,12 @@ async function tomtom(punkte, mitAnweisungen, opt = {}) {
     }
     if (!d) d = await hole(null);
   } else d = await hole(koerper);
-  const r = d.routes[0];
+  const e = leseRoute(d.routes[0]);
+  if (opt.alternativen) e.alternativen = d.routes.slice(1).map(leseRoute);
+  return e;
+}
+/** Eine Route aus der TomTom-Antwort in unsere Form bringen. */
+function leseRoute(r) {
   const linie = [];
   r.legs.forEach(l => l.points.forEach(p => linie.push([p.latitude, p.longitude])));
   return {
@@ -196,8 +218,9 @@ function rechteckeVon(m) {
   return recht;
 }
 /** Sperren nach Abstand zur geplanten Strecke (Geraden zwischen den Punkten), nächste zuerst. */
-function meideReihenfolge(punkte) {
-  if (!meiden.length || !punkte || !punkte.length) return [];
+function meideReihenfolge(punkte, mitHere = false) {
+  const alle = mitHere ? [...meiden, ...hereSperren] : meiden;
+  if (!alle.length || !punkte || !punkte.length) return [];
   const k = Math.cos(punkte[0].lat * Math.PI / 180);
   const abst = r => {
     const cx = (r.w + r.o) / 2 * k, cy = (r.s + r.n) / 2;
@@ -210,7 +233,7 @@ function meideReihenfolge(punkte) {
     }
     return best;
   };
-  return meiden.map(m => ({ m, d: Math.min(...rechteckeVon(m).map(abst)) })).sort((a, b) => a.d - b.d).map(x => x.m);
+  return alle.map(m => ({ m, d: Math.min(...rechteckeVon(m).map(abst)) })).sort((a, b) => a.d - b.d).map(x => x.m);
 }
 /** Dichte Punkte (alle ~8 m) entlang einer Sperre. */
 function dichtePunkte(m) {
@@ -272,13 +295,54 @@ const alsTomTomRechteck = r => ({ southWestCorner: { latitude: +r.s.toFixed(6), 
 
 async function sucheOrte(text) {
   const p = letztePos || IASI;
-  const q = new URLSearchParams({ key: einst.key, limit: 6, language: tomtomSprache(), lat: p.lat, lon: p.lng });
+  const q = new URLSearchParams({ key: einst.key, limit: 20, language: tomtomSprache(), lat: p.lat, lon: p.lng });
   const d = await holeJson(`https://api.tomtom.com/search/2/search/${encodeURIComponent(text)}.json?${q}`);
   return (d.results || []).map(r => {
     const adr = (r.address || {}).freeformAddress || '';
     const name = (r.poi || {}).name;
     return { name: name || adr, adresse: name ? adr : '', lat: r.position.lat, lng: r.position.lon };
   });
+}
+
+// Allgemeine Suche („Lidl“): alle Treffer im Umkreis von 10 km um die Position – ohne GPS um die zuletzt bekannte,
+// ganz ohne um die Kartenmitte. Nächste zuerst.
+const UMKREIS_M = 10000;
+async function sucheUmkreis(text) {
+  const c = karte && karte.getCenter(), p = letztePos || (c ? { lat: c.lat, lng: c.lng } : IASI);
+  const q = new URLSearchParams({ key: einst.key, limit: 100, language: tomtomSprache(), lat: p.lat, lon: p.lng,
+    radius: UMKREIS_M, typeahead: 'false' });
+  const d = await holeJson(`https://api.tomtom.com/search/2/search/${encodeURIComponent(text)}.json?${q}`);
+  const m = o => { const g = Math.PI / 180, x = (o.lng - p.lng) * g * Math.cos((o.lat + p.lat) / 2 * g), y = (o.lat - p.lat) * g; return Math.hypot(x, y) * 6371000; };
+  return (d.results || []).map(r => {
+    const adr = (r.address || {}).freeformAddress || '';
+    const name = (r.poi || {}).name;
+    return { name: name || adr, adresse: name ? adr : '', lat: r.position.lat, lng: r.position.lon };
+  }).filter(o => m(o) <= UMKREIS_M * 1.05).sort((a, b) => m(a) - m(b));
+}
+// Treffer der allgemeinen Suche als grüne Nadeln auf der Karte; Tipp = Pin-Box wie bei der normalen Nadel.
+// Bleiben stehen, wenn die Suchbox zuklappt – weg mit ✕ im Suchfeld, „+“ (neue Planung) oder dem Ende der Fahrt.
+let trefferMarken = [];
+const TREFFER_SVG = '<svg viewBox="0 0 28 38" aria-hidden="true"><path d="M14 37 C14 37 2 22 2 13.5 A12 12 0 0 1 26 13.5 C26 22 14 37 14 37 Z" fill="#1f9d4c" stroke="#fff" stroke-width="2.5"/><circle cx="14" cy="13.5" r="4.2" fill="#fff"/></svg>';
+function loescheTrefferMarken() { trefferMarken.forEach(m => m.remove()); trefferMarken = []; }
+function zeigeTrefferMarken(liste) {
+  loescheTrefferMarken();
+  if (!karte || !F || !liste.length) return;
+  for (const o of liste) {
+    const el = document.createElement('div');
+    el.className = 'treffermarke';
+    el.innerHTML = TREFFER_SVG;
+    el.addEventListener('click', ev => { ev.stopPropagation(); zeigeOrtAufKarte(o, false); });
+    trefferMarken.push(new maplibregl.Marker({ element: el, anchor: 'bottom' }).setLngLat([o.lng, o.lat]).addTo(karte));
+  }
+  // Karte so, dass alle Treffer unter der (offenen) Trefferliste zu sehen sind
+  const b = new maplibregl.LngLatBounds();
+  liste.forEach(o => b.extend([o.lng, o.lat]));
+  const kopf = $('#kopf').getBoundingClientRect(), r = karte.getContainer().getBoundingClientRect();
+  const oben = Math.min(Math.max(70, kopf.bottom - r.top + 16), r.height - 220);
+  F.folgen = false;
+  zielFolgteVorher = false;
+  $('#zentrieren').hidden = false;
+  karte.fitBounds(b, { padding: { top: oben, bottom: 90, left: 40, right: 40 }, maxZoom: 16, pitch: 0, bearing: 0, duration: 400 });
 }
 
 // ------------------------------------------------------------ Geometrie (lokal in Metern)
@@ -334,6 +398,7 @@ const SCHIEBEN_MS = 300;
 
 function zeigeStart() {
   ansicht = 'home';
+  setTimeout(hereSteuern, 0);
   beendeWahl(false);
   beendeFavEdit();                  // Nadel und Options-Kasten gehören zur Karte, nicht auf den Home-Screen
   document.body.classList.remove('zeigt-fahrt');
@@ -342,10 +407,13 @@ function zeigeStart() {
   zeigeMessungen();
   if (!einst.key) $('#einstellungen').open = true;
   $('#key').value = einst.key;
+  $('#here').checked = !!einst.here;
+  $('#herekey').value = einst.hereKey || '';
   $('#ton').checked = einst.ton;
   $('#verkehrkarte').checked = einst.verkehrkarte;
   $('#nurfahrorte').checked = einst.nurFahrorte;
   $('#namen').checked = einst.namen !== false;
+  $('#mitschnitt').checked = einst.mitschnitt !== false;
   $('#marker').value = einst.marker;
   $('#sprache').value = einst.sprache || 'en';
   berechneVorab();
@@ -353,6 +421,7 @@ function zeigeStart() {
 
 function zeigeFahrt() {
   ansicht = 'fahrt';
+  setTimeout(hereSteuern, 0);
   document.body.classList.add('zeigt-fahrt');
   setTimeout(() => {
     if (!karte) return;
@@ -361,8 +430,10 @@ function zeigeFahrt() {
   }, SCHIEBEN_MS + 20);
 }
 
-// Neustart der App: keine Route mehr im Speicher – das Kartensymbol öffnet dann eine leere Karte
-speichere('aktiveFahrt', null); speichere('messung', null);
+// Neustart der App: keine Route mehr im Speicher – das Kartensymbol öffnet dann eine leere Karte.
+// Ausnahme: Android hat die App im Hintergrund beendet und legt sie neu an (?wieder=1) – dann bleibt die Fahrt.
+const WIEDER = /[?&]wieder=1/.test(location.search);
+if (!WIEDER) { speichere('aktiveFahrt', null); speichere('messung', null); }
 
 // ------------------------------------------------------------ Home: Kacheln
 
@@ -477,7 +548,7 @@ function benenneUm(eintrag, speicherName) {
   eintrag.geaendert = new Date().toISOString();
   speichere(speicherName, speicherName === 'routen' ? routen : favoriten);
   // läuft genau diese Route gerade: Name in der Fahrt mitziehen
-  if (speicherName === 'routen' && F && F.route.id === eintrag.id) { F.route.name = name; namefeldFuer = null; zeigePlan(); merkeAktiveFahrt(F.route, F.geaendert); }
+  if (speicherName === 'routen' && F && F.route.id === eintrag.id) { F.route.name = name; zeigePlan(); merkeAktiveFahrt(F.route, F.geaendert); }
   zeigeKacheln();
 }
 const zeigeRouten = zeigeKacheln, zeigeFavoriten = zeigeKacheln;
@@ -565,17 +636,7 @@ const MENUE_STANDARD = $('#menue .blatt').innerHTML;
 function zeigeMenue(titel, aktionen, knoepfe = null, nachZu = null) {
   const blatt = $('#menue .blatt');
   blatt.innerHTML = MENUE_STANDARD;
-  if (knoepfe) {
-    blatt.querySelectorAll('button').forEach(b => b.remove());
-    for (const [aktion, text, klasse, erklaerung] of knoepfe) {
-      const b = document.createElement('button');
-      b.dataset.aktion = aktion;
-      if (klasse) b.className = klasse;
-      b.textContent = text;
-      if (erklaerung) { const s = document.createElement('small'); s.textContent = erklaerung; b.append(s); }
-      blatt.append(b);
-    }
-  }
+  if (knoepfe) setzeMenueKnoepfe(knoepfe);
   menueAktionen = aktionen;
   if (menueZu) { const zu = menueZu; setTimeout(() => zu(null), 0); }   // noch offene Frage: „nichts gewählt“
   menueZu = nachZu;
@@ -598,6 +659,34 @@ $('#menue').addEventListener('click', e => {
 });
 /** Auswahl als Promise: liefert die Aktion des gewählten Knopfs oder null (Abbrechen, daneben, Zurück-Taste). */
 const waehle = (titel, knoepfe) => new Promise(fertig => zeigeMenue(titel, {}, knoepfe, fertig));
+function setzeMenueKnoepfe(knoepfe) {
+  const blatt = $('#menue .blatt');
+  blatt.querySelectorAll('button').forEach(b => b.remove());
+  for (const [aktion, text, klasse, erklaerung] of knoepfe) {
+    const b = document.createElement('button');
+    b.dataset.aktion = aktion;
+    if (klasse) b.className = klasse;
+    b.textContent = text;
+    if (erklaerung) { const s = document.createElement('small'); s.textContent = erklaerung; b.append(s); }
+    blatt.append(b);
+  }
+}
+/** Abfrage mit Namensfeld unter dem Titel (Speichern-Dialog). knoepfeFuer(name) liefert die Knöpfe zum gerade
+ *  eingetippten Namen – sie werden bei jeder Eingabe neu gebaut. Liefert { wahl, name }; wahl null = nichts gewählt. */
+function waehleMitNamen(titel, name, knoepfeFuer, platzhalter = 'Route name') {
+  return new Promise(fertig => {
+    const feld = document.createElement('input');
+    zeigeMenue(titel, {}, knoepfeFuer(name), w => fertig({ wahl: w, name: feld.value.trim() }));
+    feld.className = 'menuename';
+    feld.value = name;
+    feld.placeholder = platzhalter;
+    feld.autocomplete = 'off';
+    feld.spellcheck = false;
+    feld.addEventListener('input', () => setzeMenueKnoepfe(knoepfeFuer(feld.value.trim())));
+    feld.addEventListener('keydown', e => { if (e.key === 'Enter') feld.blur(); });
+    $('#menuetitel').after(feld);
+  });
+}
 
 function loesche(liste, eintrag, speicherName, frage, neuZeichnen) {
   if (!confirm(frage)) return;
@@ -671,7 +760,6 @@ function bearbeiteFavorit(f) {
   planAn = true;
   oeffneKarte();
   favEdit = { f, lat: f.lat, lng: f.lng };
-  namefeldFuer = null;
   zeigeFavMarke();
   zeigePlan();
   zeigeStelle(f, 16.5);
@@ -740,8 +828,8 @@ function anStrecke(o) {
   const [x, y] = xy(o.lat, o.lng);
   return naechster(x, y, F.xy, Math.min(F.idx, F.xy.length - 2), F.xy.length - 1).dist <= AN_STRECKE_M;
 }
-function richteSucheEin({ feld, leeren, liste, wahl, meldung }) {
-  let timer = null, nr = 0, reiter = 'suche', offen = false, treffer = null, trefferText = '';
+function richteSucheEin({ feld, leeren, liste, wahl, meldung, los = null, umkreis = null, beimLeeren = null }) {
+  let timer = null, nr = 0, reiter = 'suche', offen = false, treffer = null, trefferText = '', allgemein = false;
   const huelle = feld.closest('.suche, #kartensuche');
   const leiste = document.createElement('div');
   leiste.className = 'suchreiter';
@@ -754,8 +842,8 @@ function richteSucheEin({ feld, leeren, liste, wahl, meldung }) {
     k.onclick = () => { reiter = k.dataset.r; zeige(); };
   });
   const schliesse = () => { offen = false; leiste.hidden = true; liste.innerHTML = ''; };
-  const leere = () => { feld.value = ''; leeren.hidden = true; feld.blur(); nr++; treffer = null; schliesse(); };
-  leeren.onclick = leere;
+  const leere = () => { feld.value = ''; leeren.hidden = true; if (los) los.hidden = true; feld.blur(); nr++; treffer = null; allgemein = false; schliesse(); };
+  leeren.onclick = () => { leere(); if (beimLeeren) beimLeeren(); };
   const istFav = o => favoriten.some(f => Math.abs(f.lat - o.lat) < 1e-5 && Math.abs(f.lng - o.lng) < 1e-5);
   const zeile = (o, mitStern = true) => {
     // Zeile antippen = wählen; Stern leer = als Favorit speichern, Stern voll = ist schon einer
@@ -764,7 +852,12 @@ function richteSucheEin({ feld, leeren, liste, wahl, meldung }) {
     z.innerHTML = '<button class="hin" translate="no"><b></b><small></small></button><button class="weit"></button>' + (mitStern ? '<button class="fav" title="Save as favorite">☆</button>' : '');
     z.querySelector('b').textContent = o.name;
     z.querySelector('small').textContent = o.adresse || '';
-    z.querySelector('.hin').onclick = z.querySelector('.weit').onclick = () => { const w = { ...o }; leere(); wahl(w); };
+    z.querySelector('.hin').onclick = z.querySelector('.weit').onclick = () => {
+      const w = { ...o };
+      // aus der allgemeinen Suche: Text bleibt stehen (✕ räumt später auch die grünen Punkte weg), Liste zu
+      if (allgemein && trefferText === feld.value.trim()) { schliesse(); feld.blur(); } else leere();
+      wahl(w);
+    };
     // rechts: Luftlinie ab hier, darunter „on route“, wenn der Ort an der noch offenen Strecke liegt
     const weit = z.querySelector('.weit');
     if (letztePos) weit.innerHTML = `<span translate="no">${luftlinie(letztePos, o)}</span>`;
@@ -794,8 +887,11 @@ function richteSucheEin({ feld, leeren, liste, wahl, meldung }) {
     if (reiter === 'suche') {
       if (text.length < 3) leerText('Type an address or place');
       else if (!treffer || trefferText !== text) leerText('Searching …');
-      else if (!treffer.length) leerText('Nothing found.');
-      else treffer.forEach(o => liste.appendChild(zeile(o)));
+      else if (!treffer.length) leerText(allgemein ? 'Nothing found within 10 km.' : 'Nothing found.');
+      else {
+        if (allgemein) leerText(`${treffer.length} within 10 km – marked green on the map`);
+        treffer.forEach(o => liste.appendChild(zeile(o)));
+      }
     } else if (reiter === 'verlauf') {
       const v = verlauf.filter(passt);
       if (!v.length) leerText(verlauf.length ? 'Nothing matches.' : 'No destinations yet.');
@@ -816,6 +912,8 @@ function richteSucheEin({ feld, leeren, liste, wahl, meldung }) {
     const text = feld.value.trim();
     nr++;
     offen = true;
+    if (los) los.hidden = text.length < 3;
+    if (trefferText !== text) allgemein = false;
     zeige();
     if (reiter !== 'suche' || text.length < 3) return;
     if (!einst.key) { meldung('Enter the TomTom key in Settings first.', true); return; }
@@ -824,11 +922,33 @@ function richteSucheEin({ feld, leeren, liste, wahl, meldung }) {
       try {
         const r = await sucheOrte(text);
         if (n !== nr) return;
-        treffer = r; trefferText = text;
+        treffer = r; trefferText = text; allgemein = false;
         zeige();
       } catch (e) { meldung('Search failed: ' + e.message, true); }
     }, 400);
   });
+  // Lupe bzw. Enter: allgemeine Suche – alle Treffer im Umkreis, Liste bleibt offen, Tastatur geht zu
+  if (los && umkreis) {
+    const starte = async () => {
+      const text = feld.value.trim();
+      if (text.length < 3) return;
+      if (!einst.key) { meldung('Enter the TomTom key in Settings first.', true); return; }
+      clearTimeout(timer);
+      const n = ++nr;
+      reiter = 'suche'; offen = true; allgemein = true; treffer = null; trefferText = '';
+      feld.blur();
+      zeige();
+      try {
+        const r = await umkreis(text);
+        if (n !== nr) return;
+        treffer = r; trefferText = text;
+        zeige();
+      } catch (e) { if (n === nr) { allgemein = false; meldung('Search failed: ' + e.message, true); } }
+    };
+    los.addEventListener('pointerdown', e => e.preventDefault());
+    los.onclick = starte;
+    feld.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); starte(); } });
+  }
   // im Haus-Reiter nachträglich suchen, wenn man mit Text aus einem anderen Reiter wechselt
   leiste.querySelector('[data-r="suche"]').addEventListener('click', () => {
     const text = feld.value.trim();
@@ -850,7 +970,9 @@ function merkeFavorit(o) {
 richteSucheEin({ feld: $('#suchfeld'), leeren: $('#suchleeren'), liste: $('#treffer'), meldung: startStatus,
   wahl: o => { fahrModus(); fahreZu(o); } });
 richteSucheEin({ feld: $('#ksuchfeld'), leeren: $('#ksuchleeren'), liste: $('#ktreffer'),
-  meldung: t => fahrtStatus(t), wahl: o => zeigeOrtAufKarte(o) });
+  meldung: t => fahrtStatus(t), wahl: o => zeigeOrtAufKarte(o),
+  los: $('#ksuchlos'), beimLeeren: loescheTrefferMarken,
+  umkreis: async text => { const r = await sucheUmkreis(text); zeigeTrefferMarken(r); return r; } });
 
 // „+“ im Suchkasten: zur Vollbildkarte, Suchkasten kommt mit, Nadel ist scharf
 $('#suchplus').onclick = () => {
@@ -858,9 +980,9 @@ $('#suchplus').onclick = () => {
   planAn = true;
   speichere('aktiveFahrt', null);       // immer von vorn: leere Karte, die gerade geladene wird verworfen
   beendeFavEdit();
-  namefeldFuer = null;
-  $('#namefeld').value = '';
   $('#ksuchfeld').value = '';
+  $('#ksuchleeren').hidden = $('#ksuchlos').hidden = true;
+  loescheTrefferMarken();
   $('#ktreffer').innerHTML = '';
   beginne({ id: null, name: '', leer: true, frei: true, punkte: [] });
 };
@@ -874,6 +996,10 @@ $('#parkhome').onclick = () => {
 };
 
 $('#key').onchange = e => { einst.key = e.target.value.trim(); speichere('einstellungen', einst); zeigeStart(); };
+// HERE: Schalter und Schlüssel – aus oder ohne Schlüssel läuft alles nur mit TomTom
+$('#here').onchange = e => { einst.here = e.target.checked; speichere('einstellungen', einst); hereSteuern(); };
+$('#herekey').onchange = e => { einst.hereKey = e.target.value.trim(); speichere('einstellungen', einst); hereSteuern(); };
+$('#hereinfo').onclick = () => { const h = $('#herehilfe'); h.hidden = !h.hidden; $('#hereinfo').classList.toggle('aktiv', !h.hidden); };
 $('#ton').onchange = e => { einst.ton = e.target.checked; speichere('einstellungen', einst); };
 $('#verkehrkarte').onchange = e => { einst.verkehrkarte = e.target.checked; speichere('einstellungen', einst); };
 $('#sprache').onchange = e => {
@@ -888,6 +1014,10 @@ const zeigeNamenEinst = () => document.body.classList.toggle('ohne-namen', einst
 zeigeNamenEinst();
 $('#namen').onchange = e => { einst.namen = e.target.checked; speichere('einstellungen', einst); zeigeNamenEinst(); };
 $('#nurfahrorte').onchange = e => { einst.nurFahrorte = e.target.checked; speichere('einstellungen', einst); zeigeOrte(); };
+// GPS-Mitschnitt: Java schreibt jede rohe Messung in eine Datei auf dem Telefon (zum Auswerten am PC)
+const meldeMitschnitt = () => { if (window.Android && Android.gpsMitschnitt) Android.gpsMitschnitt(einst.mitschnitt !== false); };
+meldeMitschnitt();
+$('#mitschnitt').onchange = e => { einst.mitschnitt = e.target.checked; speichere('einstellungen', einst); meldeMitschnitt(); };
 $('#marker').onchange = e => {
   einst.marker = e.target.value;
   speichere('einstellungen', einst);
@@ -923,7 +1053,7 @@ const alleMarken = new Set();
   P.remove = function () { alleMarken.delete(this); return weg.call(this); };
 }
 // Beim Fahren (geneigt, Karte folgt) tauchen gesetzte Symbole erst ab 600 m Entfernung auf, nicht schon am Horizont
-const MARKEN_AB_M = 600, GESETZT = '.meidmarke, .parkmarke, .buchstabe, .ankerpunkt, .favmarke';
+const MARKEN_AB_M = 600, GESETZT = '.meidmarke, .parkmarke, .buchstabe, .ankerpunkt, .favmarke, .stoermarke';
 function pruefeMarken(marken = alleMarken) {
   if (!karte) return;
   const t = karte.transform, M = t.pixelMatrix, W = t.worldSize;
@@ -1301,7 +1431,7 @@ async function umfahreMeiden() {
       const schl = `${a.lat},${a.lng}>${b.lat},${b.lng}|${treffer.map(m => m.id).sort().join(',')}`;
       if (meidenFest.has(schl)) continue;
       let leg;
-      try { leg = rundeLinie((await tomtom([a, b], false, { verkehr: false })).legs)[0]; } catch { continue; }   // später nochmal
+      try { leg = rundeLinie((await tomtom([a, b], false, { verkehr: false, hereSperren: false })).legs)[0]; } catch { continue; }   // später nochmal
       if (meiden.some(m => legTrifft(leg, m))) { meidenFest.add(schl); continue; }
       r.linie = r.linie.slice();
       r.linie[i] = leg;
@@ -1361,22 +1491,453 @@ function zeichneStau(linie, stau, startOff = 0) {
   stauGemalt = '';
   maleStau();
 }
-/** Stau-Abschnitte zeichnen – nur was noch vor uns liegt. */
+/** Stau-Abschnitte zeichnen – nur was noch vor uns liegt. TomTom-Abschnitte, mit HERE gemischt (falls an). */
 function maleStau() {
   if (!stauRoh) return;
-  const { linie, stau, startOff, kum } = stauRoh;
+  const { linie, stau, startOff, kum } = stauRoh, ges = kum[kum.length - 1];
   const ab = F && !F.abseits ? (abgefahren || 0) - startOff : -1;
+  const mixStand = hereAn() && hereFluss ? hereFluss.zeit : 0;
+  if (!stauRoh.mix || stauRoh.mixStand !== mixStand) { stauRoh.mix = stauMischung(linie, stau, kum); stauRoh.mixStand = mixStand; }
+  const g = stauRoh.mix, stuecke = [];
   // nur echte Verzögerungen einfärben (Grad 0 = keine: dort bleibt die Route blau)
-  const offen = stau.filter(s => s.bis > s.von && s.grad >= 1).map(s => {
-    let von = s.von;
-    while (von < s.bis && kum[von] < ab) von++;
-    return { s, von };
-  }).filter(o => o.von < o.s.bis);
-  const stand = 'x' + offen.map(o => o.von).join();          // nichts Neues: der Karte keine Arbeit machen
+  for (let i = 0; i < g.length;) {
+    let j = i + 1;
+    while (j < g.length && g[j] === g[i]) j++;
+    const a = Math.max(i * HERE_BIN, ab), b = Math.min(j * HERE_BIN, ges);
+    if (g[i] >= 1 && b - a > 1) stuecke.push({ a, b, grad: g[i] });
+    i = j;
+  }
+  const stand = 'x' + mixStand + stuecke.map(o => Math.round(o.a / 20) + ':' + o.grad).join();   // nichts Neues: der Karte keine Arbeit machen
   if (stand === stauGemalt) return;
   stauGemalt = stand;
-  setzeDaten('stau', { type: 'FeatureCollection', features: offen.map(({ s, von }) =>
-    linieGeo(linie.slice(von, s.bis + 1), { farbe: STAU_FARBE[s.grad] || '#f97316' })) });
+  setzeDaten('stau', { type: 'FeatureCollection', features: stuecke.map(o =>
+    linieGeo(linieZwischen(linie, kum, o.a, o.b), { farbe: STAU_FARBE[o.grad] || '#f97316' })) });
+}
+
+// ------------------------------------------------------------ HERE (Schalter in den Einstellungen)
+// TomTom bleibt die Grundlage (Karte, Route, Ansagen, Stau-Abschnitte). HERE ergänzt und korrigiert:
+// · Verkehrsfluss entlang der Route → rote/orange Abschnitte werden verlängert, verkürzt oder kommen dazu,
+//   die Ankunftszeit mischt beide Verzögerungen (nur wo HERE live misst)
+// · Störungen an der Route (Sperrung, Unfall, Baustelle, Gefahr) als Marken; Sperrungen gelten fürs Routing
+//   als vorübergehende Sperrflächen – feste Routen werden nur für diese Fahrt umgeleitet, nie gespeichert.
+// Abrufe nur auf der Karte: Fluss alle 2 min, Störungen alle 5 min, je für die nächsten 15 km.
+
+const hereAn = () => !!(einst.here && einst.hereKey);
+const HERE_FLUSS_MS = 120000, HERE_STOER_MS = 300000, HERE_VORAUS_M = 15000, HERE_BIN = 10, HERE_LIVE = 0.7;
+let hereFluss = null;              // { zeit, liste: [{ pts: [[x, y, d]], abschnitte: [{ bis (m), grad, tempo, frei, live }] }] }
+let hereStoerungen = [];           // [{ id, art, gesperrt, text, bis, strecke, lat, lng, off }]
+let hereSperren = [];              // Sperrungen als Sperrflächen (wie „Avoid“, nur vorübergehend)
+let hereStoerMarken = [], hereAngesagt = new Set(), hereTimer = [], hereZuletzt = 0;
+
+/** HERE Flexible Polyline (Präzision 5, 2D). */
+const FLEX = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+function flexPolyline(pts) {
+  const uns = v => { let t = ''; while (v > 0x1f) { t += FLEX[(v & 0x1f) | 0x20]; v = Math.floor(v / 32); } return t + FLEX[v]; };
+  const sig = v => uns(v < 0 ? -2 * v - 1 : 2 * v);
+  let t = uns(1) + uns(5), la = 0, ln = 0;
+  for (const [a, b] of pts) { const A = Math.round(a * 1e5), B = Math.round(b * 1e5); t += sig(A - la) + sig(B - ln); la = A; ln = B; }
+  return t;
+}
+/** Linie ausdünnen (Douglas-Peucker, 8 m) – der Korridor braucht nur die Form. */
+function duenneAus(linie, tol = 8) {
+  if (linie.length <= 2) return linie.slice();
+  const P = linie.map(q => xy(q[0], q[1])), behalte = new Uint8Array(linie.length);
+  behalte[0] = behalte[linie.length - 1] = 1;
+  const stapel = [[0, linie.length - 1]];
+  while (stapel.length) {
+    const [a, b] = stapel.pop();
+    const [ax, ay] = P[a], [bx, by] = P[b], dx = bx - ax, dy = by - ay, l = Math.hypot(dx, dy) || 1;
+    let best = -1, bd = tol;
+    for (let i = a + 1; i < b; i++) { const d = Math.abs((P[i][0] - ax) * dy - (P[i][1] - ay) * dx) / l; if (d > bd) { bd = d; best = i; } }
+    if (best > 0) { behalte[best] = 1; stapel.push([a, best], [best, b]); }
+  }
+  return linie.filter((q, i) => behalte[i]);
+}
+/** Korridor-Abfragen für ein Stück Linie (höchstens 150 Punkte je Abfrage). */
+async function holeHere(art, linie, radius, extra = '') {
+  const pts = duenneAus(linie), aus = [];
+  for (let i = 0; i < pts.length - 1; i += 149) {
+    const teil = pts.slice(i, i + 150);
+    const url = `https://data.traffic.hereapi.com/v7/${art}?in=corridor:${flexPolyline(teil)};r=${radius}` +
+      `&locationReferencing=shape${extra}&apiKey=${encodeURIComponent(einst.hereKey)}`;
+    const d = await holeJson(url, 12000);
+    aus.push(...(d.results || []));
+  }
+  return aus;
+}
+/** Stück der Route ab dem Fortschritt (höchstens HERE_VORAUS_M). */
+function hereStueck() {
+  if (!F || !F.linie || !F.kum) return null;
+  const ab = Math.max(0, (F.fortschritt || 0) - 100), bis = ab + HERE_VORAUS_M;
+  const st = F.linie.filter((q, i) => F.kum[i] >= ab && F.kum[i] <= bis);
+  return st.length >= 2 ? st : F.linie.slice(0, 2);
+}
+/** HERE-Stau-Grad in der TomTom-Skala: 1 gelb, 2 orange, 3 rot, 4 gesperrt. */
+const hereGrad = f => f.traversability === 'closed' || f.jamFactor >= 10 ? 4 : f.jamFactor >= 8 ? 3 : f.jamFactor >= 6 ? 2 : f.jamFactor >= 4 ? 1 : 0;
+/** Fluss-Ergebnisse in Punkte (lokale Meter, Länge entlang des Stücks) und Abschnitte (Unterabschnitte) umsetzen. */
+function leseFluss(liste) {
+  return liste.map(r => {
+    const pts = [];
+    let d = 0, vor = null;
+    for (const l of ((r.location || {}).shape || {}).links || []) for (const p of l.points || []) {
+      const [x, y] = xy(p.lat, p.lng);
+      if (vor) d += Math.hypot(x - vor[0], y - vor[1]);
+      if (!vor || x !== vor[0] || y !== vor[1]) pts.push([x, y, d]);
+      vor = [x, y];
+    }
+    const f = r.currentFlow || {}, teil = f.subSegments && f.subSegments.length ? f.subSegments : [{ ...f, length: d || 1 }];
+    let bis = 0;
+    const abschnitte = teil.map(t => ({ bis: (bis += t.length || 0), grad: hereGrad(t), tempo: t.speed, frei: t.freeFlow,
+      live: (t.confidence != null ? t.confidence : f.confidence || 0) >= HERE_LIVE }));
+    // Unterabschnitte summieren sich nicht immer genau zur Form: auf deren Länge strecken
+    const k = bis > 0 && d > 0 ? d / bis : 1;
+    abschnitte.forEach(a => { a.bis *= k; });
+    return { pts, abschnitte };
+  }).filter(r => r.pts.length >= 2);
+}
+/** HERE-Werte auf eine Linie legen: je 10-m-Stück der beste passende Wert (≤ 15 m daneben, gleiche Richtung). */
+const hereCache = new WeakMap();
+function hereAufLinie(linie, daten = hereFluss) {
+  if (!daten || !linie || linie.length < 2) return null;
+  const c = hereCache.get(linie);
+  if (c && c.zeit === daten.zeit) return c.bins;
+  const P = linie.map(q => xy(q[0], q[1])), kum = [0];
+  for (let i = 1; i < P.length; i++) kum.push(kum[i - 1] + Math.hypot(P[i][0] - P[i - 1][0], P[i][1] - P[i - 1][1]));
+  const n = Math.max(1, Math.ceil(kum[kum.length - 1] / HERE_BIN)), bins = new Array(n).fill(null);
+  // Raster der Liniensegmente (50 m), damit nicht jeder Prüfpunkt die ganze Linie absucht
+  const Z = 50, raster = new Map(), zelle = (x, y) => Math.floor(x / Z) + ',' + Math.floor(y / Z);
+  for (let i = 0; i < P.length - 1; i++) {
+    const x0 = Math.min(P[i][0], P[i + 1][0]), x1 = Math.max(P[i][0], P[i + 1][0]), y0 = Math.min(P[i][1], P[i + 1][1]), y1 = Math.max(P[i][1], P[i + 1][1]);
+    for (let gx = Math.floor(x0 / Z); gx <= Math.floor(x1 / Z); gx++) for (let gy = Math.floor(y0 / Z); gy <= Math.floor(y1 / Z); gy++) {
+      const k = gx + ',' + gy; if (!raster.has(k)) raster.set(k, []); raster.get(k).push(i);
+    }
+  }
+  for (const r of daten.liste) {
+    for (let s = 0; s < r.pts.length - 1; s++) {
+      const [ax, ay, ad] = r.pts[s], [bx, by, bd] = r.pts[s + 1], l = Math.hypot(bx - ax, by - ay);
+      if (!l) continue;
+      const ux = (bx - ax) / l, uy = (by - ay) / l, schritte = Math.max(1, Math.ceil(l / 8));
+      for (let k = 0; k <= schritte; k++) {
+        const x = ax + (bx - ax) * k / schritte, y = ay + (by - ay) * k / schritte, dHier = ad + (bd - ad) * k / schritte;
+        const a = r.abschnitte.find(t => dHier <= t.bis + 0.5) || r.abschnitte[r.abschnitte.length - 1];
+        let best = null;
+        for (let gx = -1; gx <= 1; gx++) for (let gy = -1; gy <= 1; gy++) {
+          for (const i of raster.get((Math.floor(x / Z) + gx) + ',' + (Math.floor(y / Z) + gy)) || []) {
+            const [px, py] = P[i], [qx, qy] = P[i + 1], dx = qx - px, dy = qy - py, l2 = dx * dx + dy * dy;
+            if (!l2) continue;
+            const t = Math.max(0, Math.min(1, ((x - px) * dx + (y - py) * dy) / l2));
+            const d = Math.hypot(x - px - t * dx, y - py - t * dy);
+            if (d > 15 || (best && d >= best.d)) continue;
+            if ((dx * ux + dy * uy) / Math.sqrt(l2) < 0.77) continue;          // Richtung weicht > 40° ab (Gegenfahrbahn)
+            best = { d, m: kum[i] + t * Math.sqrt(l2) };
+          }
+        }
+        if (!best) continue;
+        const b = Math.min(n - 1, Math.floor(best.m / HERE_BIN)), alt = bins[b];
+        if (!alt || (a.live && !alt.live) || (a.live === alt.live && a.grad > alt.grad)) bins[b] = a;
+      }
+    }
+  }
+  hereCache.set(linie, { zeit: daten.zeit, bins });
+  return bins;
+}
+/** Stau-Grad je 10-m-Stück aus TomTom (Abschnitte nach Punktindex) und HERE gemischt. */
+function stauMischung(linie, stau, kum) {
+  const n = Math.max(1, Math.ceil(kum[kum.length - 1] / HERE_BIN)), tt = new Int8Array(n);
+  for (const s of stau) {
+    if (!(s.bis > s.von) || !(s.grad >= 1)) continue;
+    const a = Math.floor(kum[Math.min(s.von, kum.length - 1)] / HERE_BIN), b = Math.ceil(kum[Math.min(s.bis, kum.length - 1)] / HERE_BIN);
+    for (let i = Math.max(0, a); i < Math.min(n, b); i++) tt[i] = Math.max(tt[i], s.grad);
+  }
+  const h = hereAn() ? hereAufLinie(linie) : null;
+  if (!h) return tt;
+  const aus = new Int8Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = tt[i], x = h[i] && h[i].live ? h[i].grad : null;
+    aus[i] = x == null ? t
+      : x === 4 ? 4                                   // HERE meldet gesperrt
+      : t >= 1 && x >= 1 ? Math.max(t, x)            // beide Stau: der stärkere
+      : t === 0 && x >= 2 ? x                         // nur HERE, deutlich: Abschnitt verlängert bzw. neu
+      : t >= 2 && x === 0 ? t - 1                     // nur TomTom, HERE live frei: eine Stufe heller
+      : t;
+  }
+  // Lücken bis 20 m zwischen gleichen Graden schließen, einzelne 10-m-Krümel weg
+  for (let i = 1; i < n - 1; i++) {
+    if (!aus[i] && aus[i - 1] && (aus[i + 1] === aus[i - 1] || (i + 2 < n && aus[i + 2] === aus[i - 1]))) aus[i] = aus[i - 1];
+    if (aus[i] && !aus[i - 1] && !aus[i + 1] && !tt[i]) aus[i] = 0;
+  }
+  return aus;
+}
+/** Teilstück einer Linie zwischen a und b Metern. */
+function linieZwischen(linie, kum, a, b) {
+  const pkt = d => {
+    let i = 1; while (i < kum.length - 1 && kum[i] < d) i++;
+    const t = (d - kum[i - 1]) / ((kum[i] - kum[i - 1]) || 1), p = linie[i - 1], q = linie[i];
+    return [p[0] + (q[0] - p[0]) * Math.max(0, Math.min(1, t)), p[1] + (q[1] - p[1]) * Math.max(0, Math.min(1, t))];
+  };
+  const aus = [pkt(a)];
+  for (let i = 0; i < linie.length; i++) if (kum[i] > a && kum[i] < b) aus.push(linie[i]);
+  aus.push(pkt(b));
+  return aus;
+}
+/** Zeit und Verzögerung mit HERE: wo HERE live misst, zählt die Mitte aus beiden Verzögerungen. */
+function zeitMitHere(e, daten = hereFluss) {
+  const roh = { zeit: e.zeit, verz: e.verz || 0 };
+  if (!hereAn() || !daten || !e.linie || e.linie.length < 2) return roh;
+  const h = hereAufLinie(e.linie, daten);
+  if (!h) return roh;
+  if (!e.kum) {
+    e.kum = [0];
+    for (let k = 1; k < e.linie.length; k++) {
+      const [ax, ay] = xy(e.linie[k - 1][0], e.linie[k - 1][1]), [bx, by] = xy(e.linie[k][0], e.linie[k][1]);
+      e.kum.push(e.kum[k - 1] + Math.hypot(bx - ax, by - ay));
+    }
+  }
+  // je 10-m-Stück, wo HERE live misst: TomTom-Verzögerung (anteilig aus seinen Stau-Abschnitten) gegen HERE-Verzögerung.
+  // HERE zählt nur auf echten Stau-Stücken (Grad ≥ 1) – sonst rechnet HERE gegen freie Fahrt ohne Ampeln und läge immer drüber.
+  const tt = new Float64Array(h.length);
+  for (const s of e.stau || []) {
+    if (!s.verz) continue;
+    const a = Math.floor(e.kum[Math.min(s.von, e.kum.length - 1)] / HERE_BIN), b = Math.max(a + 1, Math.ceil(e.kum[Math.min(s.bis, e.kum.length - 1)] / HERE_BIN));
+    for (let i = Math.max(0, a); i < Math.min(h.length, b); i++) tt[i] += s.verz / (b - a);
+  }
+  let dt = 0, mitte = 0, gedeckt = 0;
+  h.forEach((x, i) => {
+    if (!x || !x.live) return;
+    gedeckt++;
+    const dh = x.grad >= 1 && x.tempo > 0 && x.frei > 0 ? Math.max(0, HERE_BIN / Math.max(1, x.tempo) - HERE_BIN / x.frei) : 0;
+    dt += tt[i];
+    mitte += (tt[i] + dh) / 2;
+  });
+  if (!gedeckt) return roh;
+  return { zeit: Math.max(0, e.zeit - dt + mitte), verz: Math.max(0, roh.verz - dt + mitte) };
+}
+
+/** HERE-Störungen umsetzen (Sperrung, Unfall, Baustelle, Gefahr). */
+const HERE_ARTEN = { accident: 'unfall', roadClosure: 'sperre', construction: 'bau', disabledVehicle: 'gefahr', roadHazard: 'gefahr' };
+function leseStoerungen(liste) {
+  const aus = [];
+  for (const r of liste) {
+    const d = r.incidentDetails || {}, gesperrt = !!d.roadClosed || d.type === 'roadClosure';
+    let art = gesperrt ? 'sperre' : HERE_ARTEN[d.type];
+    if (!art) continue;
+    const strecke = [];
+    for (const l of ((r.location || {}).shape || {}).links || []) for (const p of l.points || []) strecke.push([p.lat, p.lng]);
+    if (!strecke.length) continue;
+    aus.push({ id: 'here:' + d.id, art, gesperrt, text: ((d.description || d.summary || {}).value || ''), bis: d.endTime || null,
+      strecke, lat: strecke[0][0], lng: strecke[0][1], name: ((d.description || {}).value || '') });
+  }
+  return aus;
+}
+/** Störungen von TomTom (Incident Details v5) im Rechteck um das Routenstück: Sperrung, Unfall, Baustelle, Gefahr. */
+const TT_ARTEN = { 1: 'unfall', 3: 'gefahr', 5: 'gefahr', 7: 'bau', 8: 'sperre', 9: 'bau', 11: 'gefahr', 14: 'gefahr' };
+async function tomtomStoerungen(st) {
+  let s0 = 90, w0 = 180, n0 = -90, o0 = -180;
+  for (const [la, ln] of st) { s0 = Math.min(s0, la); n0 = Math.max(n0, la); w0 = Math.min(w0, ln); o0 = Math.max(o0, ln); }
+  const rand = 0.002;
+  const felder = '{incidents{type,geometry{type,coordinates},properties{id,iconCategory,events{description},endTime}}}';
+  const q = new URLSearchParams({ key: einst.key, bbox: [w0 - rand, s0 - rand, o0 + rand, n0 + rand].map(x => x.toFixed(5)).join(','),
+    fields: felder, language: tomtomSprache(), timeValidityFilter: 'present' });
+  const d = await holeJson(`https://api.tomtom.com/traffic/services/5/incidentDetails?${q}`, 12000);
+  const aus = [];
+  for (const x of d.incidents || []) {
+    const p = x.properties || {}, art = TT_ARTEN[p.iconCategory], g = x.geometry || {};
+    if (!art) continue;
+    const strecke = g.type === 'Point' ? [[g.coordinates[1], g.coordinates[0]]] : (g.coordinates || []).map(c => [c[1], c[0]]);
+    if (!strecke.length) continue;
+    const text = (p.events || []).map(e => e.description).filter(Boolean).join(', ');
+    aus.push({ id: 'tt:' + p.id, art, gesperrt: art === 'sperre', text, bis: p.endTime || null, strecke, lat: strecke[0][0], lng: strecke[0][1], name: text });
+  }
+  return aus;
+}
+/** Liegt die Störung an diesem Routenstück (≤ 40 m)? */
+function stoerungAnStueck(s, st) {
+  const P = st.map(q => xy(q[0], q[1]));
+  return s.strecke.some(q => { const [x, y] = xy(q[0], q[1]); return naechster(x, y, P, 0, P.length - 1).dist <= 40; });
+}
+const STOER_SVG = {
+  sperre: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" fill="#c0392b" stroke="#fff" stroke-width="2"/><rect x="5.5" y="10" width="13" height="4" rx="1" fill="#fff"/></svg>',
+  unfall: '<svg viewBox="0 0 24 24"><path d="M12 2 L23 21 H1 Z" fill="#dc2626" stroke="#fff" stroke-width="2" stroke-linejoin="round"/><path d="M12 9 V14" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/><circle cx="12" cy="17.6" r="1.5" fill="#fff"/></svg>',
+  bau: '<svg viewBox="0 0 24 24"><path d="M12 2 L23 21 H1 Z" fill="#f97316" stroke="#fff" stroke-width="2" stroke-linejoin="round"/><path d="M12 9 V14" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/><circle cx="12" cy="17.6" r="1.5" fill="#fff"/></svg>',
+  gefahr: '<svg viewBox="0 0 24 24"><path d="M12 2 L23 21 H1 Z" fill="#eab308" stroke="#fff" stroke-width="2" stroke-linejoin="round"/><path d="M12 9 V14" stroke="#111" stroke-width="2.6" stroke-linecap="round"/><circle cx="12" cy="17.6" r="1.5" fill="#111"/></svg>',
+};
+const STOER_TEXT = { sperre: 'Road closed', unfall: 'Accident', bau: 'Roadworks', gefahr: 'Hazard' };
+function zeigeStoerungen() {
+  hereStoerMarken.forEach(m => m.remove());
+  hereStoerMarken = [];
+  if (!karte) return;
+  for (const s of hereStoerungen) {
+    const el = document.createElement('div');
+    el.className = 'stoermarke ' + s.art;
+    el.innerHTML = STOER_SVG[s.art];
+    el.addEventListener('click', ev => {
+      ev.stopPropagation();
+      const bis = s.bis && new Date(s.bis) - Date.now() < 7 * 864e5 ? ` – until ${uhr(new Date(s.bis))}` : '';
+      fahrtStatus(STOER_TEXT[s.art] + (s.text && s.text !== STOER_TEXT[s.art] ? ': ' + s.text : '') + bis);
+    });
+    hereStoerMarken.push(new maplibregl.Marker({ element: el }).setLngLat([s.lng, s.lat]).addTo(karte));
+  }
+}
+/** Lage der Störungen entlang der laufenden Route (für Ansage und Umleitung), sonst -1. */
+function stoerungAufRoute(s) {
+  if (!F || !F.xy) return -1;
+  let best = null;
+  for (const q of s.strecke) {
+    const [x, y] = xy(q[0], q[1]), n = naechster(x, y, F.xy, 0, F.xy.length - 1);
+    if (n.dist <= 25 && (!best || versatz(n) < best)) best = versatz(n);
+  }
+  return best == null ? -1 : best;
+}
+/** Ansage, wenn eine Sperrung oder ein Unfall in den nächsten 2 km auf der Route liegt (je Störung einmal). */
+function hereAnsage() {
+  if (!F || !F.linie || F.ziel) return;
+  for (const s of hereStoerungen) {
+    if (s.off == null || s.off < 0 || hereAngesagt.has(s.id) || (s.art !== 'sperre' && s.art !== 'unfall')) continue;
+    const vor = s.off - (F.fortschritt || 0);
+    if (vor > 0 && vor <= 2000) { hereAngesagt.add(s.id); sprich(s.art === 'sperre' ? 'Road closed ahead.' : 'Accident ahead.'); }
+  }
+}
+
+async function hereFlussHolen() {
+  const st = hereStueck();
+  if (!st || !hereAn()) return;
+  hereZuletzt = Date.now();
+  try {
+    const liste = leseFluss(await holeHere('flow', st, 25));
+    hereFluss = { zeit: Date.now(), liste };
+    hereFehlerZahl = 0;
+    if (!F) return;
+    stauGemalt = ''; maleStau();
+    if (F.eta && !F.ziel) zeigeEta(F.eta, false);
+  } catch (e) { hereFehler(e); }
+}
+/** Störungen an der Route: TomTom immer, HERE zusätzlich (wenn an). Doppelte (gleiche Art, ≤ 60 m) nur einmal. */
+async function hereStoerungenHolen() {
+  const st = hereStueck();
+  if (!st) return;
+  const [tt, he] = await Promise.all([
+    einst.key ? tomtomStoerungen(st).catch(() => null) : null,
+    hereAn() ? (async () => {
+      const sprache = { de: 'de-DE', ro: 'ro-RO' }[einst.sprache] || 'en-US';
+      try { const l = leseStoerungen(await holeHere('incidents', st, 40, '&lang=' + sprache)); hereFehlerZahl = 0; return l; }
+      catch (e) { hereFehler(e); return null; }
+    })() : null]);
+  if (!F || (tt == null && he == null)) return;
+  const alle = [];
+  for (const x of [...(tt || []), ...(he || [])]) {
+    if (!stoerungAnStueck(x, st)) continue;
+    const doppelt = alle.find(y => y.art === x.art && abstandM({ lat: y.lat, lng: y.lng }, { lat: x.lat, lng: x.lng }) < 60);
+    if (doppelt) { doppelt.gesperrt = doppelt.gesperrt || x.gesperrt; if (!doppelt.text) doppelt.text = x.text; continue; }
+    alle.push(x);
+  }
+  hereStoerungen = alle;
+  hereStoerungen.forEach(x => { x.off = stoerungAufRoute(x); });
+  const vorher = hereSperren.map(m => m.id).sort().join();
+  hereSperren = hereStoerungen.filter(x => x.gesperrt);
+  zeigeStoerungen();
+  hereAnsage();
+  if (hereSperren.map(m => m.id).sort().join() !== vorher) umleitenUmSperren();
+}
+/** Schlüssel abgelehnt: einmal je Schlüssel sagen (sonst sähe man nur „nichts“). Netzfehler bleiben still. */
+let hereFehlerGemeldet = '', hereFehlerZahl = 0;
+function hereFehler(e) {
+  // ein falscher Schlüssel kommt oft nur als Netzfehler an (HERE schickt dann keine CORS-Kopfzeile):
+  // zweimal hintereinander gescheitert, während TomTom in den letzten 3 min geantwortet hat = Schlüssel
+  hereFehlerZahl++;
+  const tomtomGeht = F && F.etaStand && Date.now() - F.etaStand.getTime() < 180000;
+  if ((e.code === 401 || e.code === 403 || (hereFehlerZahl >= 2 && tomtomGeht)) && hereFehlerGemeldet !== einst.hereKey) {
+    hereFehlerGemeldet = einst.hereKey;
+    fahrtStatus('HERE not reachable – check the HERE key in Settings');
+  }
+}
+/** Abrufe starten (Karte offen, Route steht) bzw. stoppen: Störungen immer, HERE-Fluss nur mit HERE. */
+let hereTimerArt = '';
+function hereSteuern() {
+  if (einst.here && !einst.hereKey && F && ansicht === 'fahrt' && hereFehlerGemeldet !== '-') {
+    hereFehlerGemeldet = '-';
+    fahrtStatus('HERE is on, but there is no HERE key in Settings');
+  }
+  if (!hereAn() && hereFluss) { hereFluss = null; stauGemalt = ''; maleStau(); }
+  const an = F && F.linie && ansicht === 'fahrt';
+  const art = an ? (hereAn() ? 'h' : 't') : '';
+  if (art === hereTimerArt && (hereTimer.length || !art)) return;
+  hereTimer.forEach(clearInterval); hereTimer = [];
+  hereTimerArt = art;
+  if (!art) return;
+  hereStoerungenHolen();
+  hereTimer.push(setInterval(hereStoerungenHolen, HERE_STOER_MS));
+  if (art === 'h') { hereFlussHolen(); hereTimer.push(setInterval(hereFlussHolen, HERE_FLUSS_MS)); }
+}
+/** Neue Strecke (Grundroute neu): sofort frische HERE-Daten für sie. */
+function hereNeueStrecke() {
+  if (Date.now() - hereZuletzt < 30000) {       // gerade erst geholt: nur neu auf die Strecke legen
+    hereStoerungen.forEach(st => { st.off = stoerungAufRoute(st); });
+    stauGemalt = ''; maleStau();
+    return;
+  }
+  hereZuletzt = Date.now();
+  hereTimer.forEach(clearInterval); hereTimer = []; hereTimerArt = '';
+  hereSteuern();
+}
+
+/** Feste Route: Abschnitte, die durch eine HERE-Sperrung führen, nur für diese Fahrt umleiten. Die Originale werden
+ *  gemerkt (nach Anfangs- und Endpunkt des Abschnitts) – gespeichert wird immer das Original. Ist die Sperrung weg,
+ *  kommt das Original zurück. */
+let umleitenLaeuft = false;
+async function umleitenUmSperren() {
+  if (!F || F.route.frei || F.route.leer || !linieGueltig(F.route) || umleitenLaeuft) return;
+  const fahrt = F, r = F.route, P = r.punkte;
+  fahrt.umleitungAlt = fahrt.umleitungAlt || {};
+  umleitenLaeuft = true;
+  let neu = false, umgeleitet = false;
+  try {
+    for (let i = 0; i < r.linie.length; i++) {
+      const schl = `${P[i].lat},${P[i].lng}>${P[i + 1].lat},${P[i + 1].lng}`;
+      const orig = fahrt.umleitungAlt[schl] || r.linie[i];
+      const voraus = !fahrt.punktOff || fahrt.punktOff[i + 1] == null || fahrt.punktOff[i + 1] > (fahrt.fortschritt || 0);
+      const trifft = hereSperren.filter(m => legTrifft(orig, m));
+      if (!trifft.length || !voraus) {
+        if (fahrt.umleitungAlt[schl]) { r.linie = r.linie.slice(); r.linie[i] = orig; delete fahrt.umleitungAlt[schl]; neu = true; }
+        continue;
+      }
+      if (fahrt.umleitungAlt[schl] && !hereSperren.some(m => legTrifft(r.linie[i], m))) continue;      // schon umgeleitet
+      let leg;
+      try { leg = rundeLinie((await tomtom([P[i], P[i + 1]], false)).legs)[0]; } catch { continue; }
+      if (F !== fahrt || hereSperren.some(m => legTrifft(leg, m))) continue;   // kein Weg drumherum: nur die Warnung
+      r.linie = r.linie.slice();
+      r.linie[i] = leg;
+      fahrt.umleitungAlt[schl] = orig;
+      neu = true;
+      fahrt.umleitungGesagt = fahrt.umleitungGesagt || new Set();
+      for (const m of trifft) if (!fahrt.umleitungGesagt.has(m.id)) { fahrt.umleitungGesagt.add(m.id); umgeleitet = true; }
+    }
+  } finally { umleitenLaeuft = false; }
+  if (!neu || F !== fahrt) return;
+  if (umgeleitet) { sprich('Road closed ahead. Rerouting.'); fahrtStatus('Road closed – detour for this drive'); trifftGesagt(fahrt); }
+  hereZuletzt = 0;                                // neue Straßen: HERE-Fluss gleich für sie holen
+  ladeGrundroute(fahrt);
+}
+/** Umgeleitete Sperrungen nicht noch einmal als „Road closed ahead“ ansagen. */
+function trifftGesagt(fahrt) { if (F === fahrt) (fahrt.umleitungGesagt || []).forEach(id => hereAngesagt.add(id)); }
+/** Linie zum Speichern: umgeleitete Abschnitte durch ihre Originale ersetzen. */
+function linieOhneUmleitung(fahrt) {
+  const r = fahrt.route, alt = fahrt.umleitungAlt || {}, P = r.punkte;
+  return r.linie.map((leg, i) => alt[`${P[i].lat},${P[i].lng}>${P[i + 1].lat},${P[i + 1].lng}`] || leg);
+}
+
+/** Freie Fahrt: TomTom-Strecke und Alternativen mit HERE bewerten, die schnellste gewinnt. */
+async function besteMitHere(e) {
+  const alle = [e, ...(e.alternativen || [])];
+  if (alle.length < 2 || !hereAn()) return e;
+  try {
+    const bew = await Promise.all(alle.map(async x => {
+      const daten = { zeit: Date.now() + Math.random(), liste: leseFluss(await holeHere('flow', x.linie.slice(0, 4000), 25)) };
+      return zeitMitHere(x, daten).zeit;
+    }));
+    let k = 0;
+    bew.forEach((z, i) => { if (z < bew[k] - 30) k = i; });      // nur wechseln, wenn es wirklich schneller ist
+    return alle[k];
+  } catch { return e; }
 }
 
 /** Anteil der Linie (0…1) bei d Metern – in Karten-Einheiten, damit er exakt zur Zeichnung passt. */
@@ -1597,12 +2158,12 @@ function kameraZiel() {
   const p = angezeigt || F.pos;
   if (ist3D()) {
     return { center: [p.lng, p.lat], pitch: kippWert(), zoom: zoomJetzt(),
-      bearing: (angezeigt && angezeigt.r != null) ? angezeigt.r : karte.getBearing(),
+      bearing: kameraRichtung(),
       padding: { top: h * 0.45, bottom: 0, left: 0, right: 0 } };
   }
   // flache 2D-Karte: nicht eingenordet, sondern wie in 3D mit der Straße nach vorn
   return { center: [p.lng, p.lat], pitch: 0, zoom: zoomJetzt(),
-    bearing: (angezeigt && angezeigt.r != null) ? angezeigt.r : karte.getBearing(),
+    bearing: kameraRichtung(),
     padding: { top: h * 0.3, bottom: 0, left: 0, right: 0 } };
 }
 
@@ -1665,20 +2226,54 @@ function richteFingerEin() {
   document.addEventListener('pointercancel', weg, true);
 }
 
-/** Fahrtrichtung glätten (GPS springt im Stand); ohne GPS-Richtung die Richtung der Route nehmen. */
-function aktualisiereRichtung(richtung, tempo) {
-  let r = tempo > 1.5 && richtung >= 0 ? richtung : null;
-  if (r == null && F && F.linie && !F.abseits) {
+/** Fahrtrichtung: nur aus guten Messungen (ab 2,5 m/s und brauchbarer Genauigkeit) oder aus der Bewegung selbst
+ *  (zwei Positionen mindestens 15 m auseinander). Sonst bleibt die letzte stabile Richtung – im Stand dreht nichts. */
+let bewegAnker = null, richtungGut = null;   // richtungGut = { r, zeit }: letzte verlässliche Fahrtrichtung
+const RICHTUNG_TEMPO = 2.5, RICHTUNG_GEN = 20;
+function aktualisiereRichtung(richtung, tempo, gen = -1, lat = null, lng = null) {
+  const genau = !(gen > RICHTUNG_GEN);
+  let r = tempo >= RICHTUNG_TEMPO && richtung >= 0 && genau ? richtung : null;
+  if (lat != null) {
+    const p = { lat, lng };
+    if (!bewegAnker || !genau) bewegAnker = genau ? p : bewegAnker;
+    else {
+      const d = abstandM(bewegAnker, p);
+      if (d >= Math.max(15, 1.5 * (gen > 0 ? gen : 0))) {
+        const [ax, ay] = xy(bewegAnker.lat, bewegAnker.lng), [bx, by] = xy(lat, lng);
+        if (r == null && tempo >= 1) r = (Math.atan2(bx - ax, by - ay) * 180 / Math.PI + 360) % 360;
+        bewegAnker = p;
+      }
+    }
+  }
+  if (r == null && F && F.linie && !F.abseits && richtungGlatt == null) {
     const a = F.linie[F.idx], b = F.linie[Math.min(F.idx + 3, F.linie.length - 1)];
-    if (a && b && (a[0] !== b[0] || a[1] !== b[1]) && richtungGlatt == null) {
+    if (a && b && (a[0] !== b[0] || a[1] !== b[1])) {
       const [ax, ay] = xy(a[0], a[1]), [bx, by] = xy(b[0], b[1]);
       r = (Math.atan2(bx - ax, by - ay) * 180 / Math.PI + 360) % 360;
     }
   }
   if (r == null) return;
+  if (tempo >= RICHTUNG_TEMPO && genau) richtungGut = { r, zeit: Date.now() };
   if (richtungGlatt == null) { richtungGlatt = r; return; }
   const diff = ((r - richtungGlatt + 540) % 360) - 180;
-  richtungGlatt = (richtungGlatt + diff * 0.6 + 360) % 360;
+  richtungGlatt = (richtungGlatt + diff * 0.5 + 360) % 360;
+}
+/** Verlässliche Fahrtrichtung der letzten 30 s (für TomTom) oder null. */
+const fahrtRichtung = () => richtungGut && Date.now() - richtungGut.zeit < 30000 ? richtungGut.r : null;
+
+// Kamera dreht ruhig: höchstens 45°/s abseits der Linie (90°/s auf der Linie), kleine Wackler unter 8° abseits gar nicht
+let kamR = null, kamZeit = 0;
+function kameraRichtung() {
+  const ziel = angezeigt && angezeigt.r != null ? angezeigt.r : null, jetzt = performance.now();
+  if (ziel == null) return karte.getBearing();
+  const dt = (jetzt - kamZeit) / 1000;
+  kamZeit = jetzt;
+  if (kamR == null || dt > 1.5 || dt < 0) return (kamR = ziel);
+  const aufLinie = angezeigt.off != null, diff = ((ziel - kamR + 540) % 360) - 180;
+  if (!aufLinie && Math.abs(diff) < 8) return kamR;
+  const schritt = Math.max((aufLinie ? 90 : 45) * dt, Math.abs(diff) * Math.min(1, dt * 2) * 0.5);
+  kamR = (kamR + Math.sign(diff) * Math.min(Math.abs(diff), schritt) + 360) % 360;
+  return kamR;
 }
 
 
@@ -1834,7 +2429,7 @@ function starteZug(ev, was) {
   const vonP = mitRoute && a >= 0 ? P[a] : null, nachP = mitRoute && b < n ? P[b] : null;
   const o1 = vonP ? F.punktOff[a] : 0, o2 = nachP ? F.punktOff[b] : (F.gesamt || 0);
   const altPts = [vonP, was.art === 'punkt' ? P[was.i] : null, nachP].filter(Boolean);
-  let aktiv = false, Z = null, vorbei = false, ring = null, letzte = ev;
+  let aktiv = false, Z = null, vorbei = false, ring = null, letzte = ev, losgelassen = false;
   // Live-Vorschau der neuen Strecke: höchstens alle 0,5 s eine Anfrage, immer nur eine gleichzeitig
   let vorschauLaeuft = false, vorschauWunsch = null, vorschauZuletzt = 0, basis = null;
   async function vorschau() {
@@ -1856,26 +2451,50 @@ function starteZug(ev, was) {
       const danach = nachP ? F.linie.filter((q, i) => F.kum[i] >= o2) : [];
       setzeDaten('vorschau', linieGeo([...davor, ...e.linie, ...danach]));
       zeigeRoute(false);
-      const dz = Math.round((e.zeit - basis.zeit) / 60);
-      const diff = dz === 0 ? ' (±0)' : ` (${dz > 0 ? '+' : '−'}${Math.abs(dz)} min)`;
-      Z.text(`${km(F.gesamt + e.laenge - basis.laenge)} · ${dauer((F.zeit || 0) + e.zeit - basis.zeit)}${diff}`);
+      Z.vorschau = { diff: e.zeit - basis.zeit, dm: e.laenge - basis.laenge, fuer: ll };
+      if (losgelassen) maleVorschau(Z);       // Pin-Box ist offen: Umweg dort eintragen
+      else {
+        const dz = Math.round((e.zeit - basis.zeit) / 60);
+        const diff = dz === 0 ? ' (±0)' : ` (${dz > 0 ? '+' : '−'}${Math.abs(dz)} min)`;
+        Z.text(`${km(F.gesamt + e.laenge - basis.laenge)} · ${dauer((F.zeit || 0) + e.zeit - basis.zeit)}${diff}`);
+      }
     } catch { /* Vorschau ist nur eine Hilfe */ }
     finally { vorschauLaeuft = false; if (vorschauWunsch) vorschau(); }
   }
-  const aufraeumen = () => {
+  // behalten = Nadel und gestrichelte Vorschau bleiben (Linie losgelassen: Pin-Box zeigt den Umweg)
+  const aufraeumen = (behalten = false) => {
     document.removeEventListener('pointermove', bewege);
     document.removeEventListener('pointerup', ende);
     document.removeEventListener('pointercancel', ende);
     document.removeEventListener('pointerdown', zweiter, true);
     clearTimeout(timer);
     if (aktiv) { karte.dragPan.enable(); karte.touchZoomRotate.enable(); }
-    ring?.remove(); Z?.weg();
+    ring?.remove(); ring = null;
+    if (behalten) return;
+    Z?.weg();
     vorbei = true;
     if (mitRoute) { setzeDaten('vorschau', GEO_LEER); zeigeRoute(true); }
     if (aktiv && F === fahrt) { F.folgen = folgte; $('#zentrieren').hidden = F.folgen; }
   };
   // zweiter Finger = Zoomen oder Drehen: dann wird nichts verschoben – auch nicht, wenn schon gezogen wird
   const zweiter = e => { if (e.pointerId !== id) aufraeumen(); };
+  /** Linie losgelassen: noch kein Anker – erst die Pin-Box mit dem Umweg (+/− Minuten). „Anchor“ setzt ihn in genau
+   *  diesem Abschnitt; Tipp daneben verwirft Box, gestrichelte Vorschau und Nadel. */
+  function zeigeZugBox(ll) {
+    aufraeumen(true);
+    losgelassen = true;
+    Z.halt();
+    zielFolgteVorher = folgte;
+    Z.abschnitt = was.j;
+    Z.eigeneVorschau = true;
+    const weg = Z.weg;
+    Z.weg = () => { weg(); vorbei = true; setzeDaten('vorschau', GEO_LEER); zeigeRoute(true); };
+    // die letzte Vorschau galt evtl. noch einer früheren Fingerstelle: für die Stelle des Loslassens nachrechnen
+    if (!Z.vorschau || Z.vorschau.fuer.lat !== ll.lat || Z.vorschau.fuer.lng !== ll.lng) { vorschauWunsch = ll; vorschau(); }
+    const ort = { lat: ll.lat, lng: ll.lng, name: `Map point ${ll.lat.toFixed(5)}, ${ll.lng.toFixed(5)}` };
+    zeigePinOptionen(Z, ort);
+    adresseZu(ll.lat, ll.lng).then(n => { if (n && zielOffen === Z) { ort.name = n; bauePinBox(); } }).catch(() => {});
+  }
   // 1 s halten (Ringe + kurzes Vibrieren), erst dann greift der Finger den Punkt bzw. die Linie
   const timer = setTimeout(() => {
     if (finger.size > 1) { aufraeumen(); return; }
@@ -1904,6 +2523,7 @@ function starteZug(ev, was) {
   function ende(e) {
     if (e.pointerId !== id) return;
     const war = aktiv, ll = war ? Z.punkt(e) : null;
+    if (war && was.art === 'linie' && e.type === 'pointerup' && F === fahrt) { fahrMenueZuletzt = Date.now(); zeigeZugBox(ll); return; }
     aufraeumen();
     if (e.type !== 'pointerup' || F !== fahrt) return;
     fahrMenueZuletzt = Date.now();
@@ -1916,10 +2536,9 @@ function starteZug(ev, was) {
       return;
     }
     const ort = { lat: ll.lat, lng: ll.lng };
-    if (was.art === 'linie') fuegeAnkerInFahrt(ort, was.j);
-    else if (was.art === 'punkt') verschiebePunkt(was.i, ort);
+    if (was.art === 'punkt') verschiebePunkt(was.i, ort);
     else if (was.art === 'park') parkeHier({ ...ort, name: parken ? parken.name : '' });
-    else if (was.art === 'fav' && favEdit) { favEdit.lat = ort.lat; favEdit.lng = ort.lng; zeigeFavMarke(); zeigeNameOk(); }
+    else if (was.art === 'fav' && favEdit) { favEdit.lat = ort.lat; favEdit.lng = ort.lng; zeigeFavMarke(); zeigeSpeichern(); }
     else if (was.art === 'leerziel') { F.route.ziel = { ...ort, name: F.route.ziel.name }; zeigePlan(); }
     else if (was.art === 'leerstart') { F.route.start = { ...ort, name: `Map point ${ort.lat.toFixed(5)}, ${ort.lng.toFixed(5)}` }; zeigePlan(); }
     if (F.folgen) folgeKamera();
@@ -1969,7 +2588,7 @@ function routeGeaendert(text) {
     merkeAktiveFahrt(r, !!r.id);
   }
   fahrtStatus(text + ' – recalculating …');
-  zeigeNameOk();
+  zeigeSpeichern();
   ladeGrundroute(F);
 }
 /** Ankerpunkt (stop = false) oder Zwischenstopp in die Route einfügen: in den Abschnitt mit dem kleinsten Umweg. */
@@ -2180,7 +2799,7 @@ async function sichereLinie(route) {
   const komplettNeu = !Array.isArray(route.linie) || route.linie.length !== P.length - 1;
   if (komplettNeu) {
     // ältere Route ohne Linie: einmalig ohne Verkehr festschreiben
-    const e = await tomtom(P, false, { verkehr: false });
+    const e = await tomtom(P, false, { verkehr: false, hereSperren: false });
     route.linie = rundeLinie(e.legs);
     // dauerhaft zur gespeicherten Route, wenn sie dort unverändert liegt
     const g = routen.find(x => x.id === route.id);
@@ -2196,7 +2815,7 @@ async function sichereLinie(route) {
     if (route.linie[i] && route.linie[i].length >= 2) continue;
     let j = i;
     while (j + 1 < route.linie.length && !route.linie[j + 1]) j++;
-    const e = await tomtom(P.slice(i, j + 2), false);
+    const e = await tomtom(P.slice(i, j + 2), false, { hereSperren: false });
     rundeLinie(e.legs).forEach((leg, k) => { route.linie[i + k] = leg; });
     i = j;
   }
@@ -2205,8 +2824,10 @@ async function sichereLinie(route) {
 /** Gespeicherte Route fahren (feste Strecke). */
 /** Laufende Fahrt merken (für Neustart der App / Rückkehr aus dem Planer), mit ungespeicherten Änderungen. */
 function merkeAktiveFahrt(route, geaendert) {
+  if (F && F.route === route && F.umleitungAlt && Array.isArray(route.linie)) route = { ...route, linie: linieOhneUmleitung(F) };
   if (!route.id) {      // geplante, noch nicht gespeicherte Route
-    speichere('aktiveFahrt', { typ: 'entwurf', name: route.name, punkte: route.punkte, stationen: route.stationen, linie: route.linie });
+    speichere('aktiveFahrt', { typ: 'entwurf', name: route.name, punkte: route.punkte, stationen: route.stationen, linie: route.linie,
+      nichtFragen: !!route.nichtFragen });
     return;
   }
   speichere('aktiveFahrt', { typ: 'route', id: route.id, name: route.name,
@@ -2219,50 +2840,58 @@ function starteFahrt(route, geaendert = false) {
   merkeAktiveFahrt(route, geaendert);
   beginne({ ...route, punkte: route.punkte.slice(), linie: Array.isArray(route.linie) ? route.linie.slice() : null });
   F.geaendert = geaendert;
+  zeigeSpeichern();
 }
 
-/** Änderungen einer Fahrt an einer gespeicherten Route: übernehmen, als neue Route speichern oder verwerfen. */
-/** Eine Abfrage für alle Fälle (✓ im Planungsmodus, Ankunft, Home, Fahrt beenden): „Save“ überschreibt, „Save new“
- *  speichert daneben (alter Name + " new" bzw. der eingetippte neue Name), „Don't save“ verwirft.
- *  Liefert 'save' | 'neu' | 'weg' – oder null, wenn nichts gewählt wurde (dann wird später noch einmal gefragt). */
+/** Änderungen einer Fahrt an einer gespeicherten Route: Speicherdialog mit Namensfeld (Speichern-Symbol auf der Karte,
+ *  Home, Ankunft, Fahrt beenden). Gleicher Name: „Save“ überschreibt, „Save new“ speichert daneben (Name + " new").
+ *  Neuer Name: das ist eine neue Route neben der alten (zuerst angeboten), „Overwrite“ überschreibt die alte unter
+ *  ihrem bisherigen Namen. „Don't save“ verwirft. Liefert 'save' | 'neu' | 'weg' – oder null (später noch einmal fragen). */
 let frageLaeuft = false;
-async function fragSpeichern(fahrt, nameNeu = null) {
-  if (!fahrt || fahrt.route.frei || !fahrt.route.id || frageLaeuft) return null;
+async function fragSpeichern(fahrt) {
+  if (!fahrt || fahrt.route.frei || !fahrt.route.id || frageLaeuft || !fahrt.geaendert) return null;
   const r = fahrt.route, alt = routen.find(x => x.id === r.id);
-  const name = (nameNeu || (alt ? alt.name : r.name)).trim();
-  if (!fahrt.geaendert && !(alt && name !== alt.name)) return null;
   if (!linieGueltig(r)) { if (F === fahrt) fahrtStatus('Wait until the route is calculated'); return null; }
-  const neuName = freierName(alt && name !== alt.name ? name : (alt ? alt.name : name) + ' new');
+  const altName = alt ? alt.name : r.name;
+  const knoepfe = n => {
+    n = n || altName;
+    const neuName = freierName(n !== altName ? n : altName + ' new');
+    const neu = ['neu', 'Save new', '', alt ? `Keeps "${alt.name}" as it is and saves "${neuName}"` : `Saves "${neuName}"`];
+    return [
+      ...(!alt ? [neu] : n !== altName ? [neu, ['save', 'Overwrite', '', `Overwrites "${alt.name}" with the changed route`]]
+        : [['save', 'Save', '', 'Overwrites the saved route'], neu]),
+      ['weg', "Don't save", 'gefahr', 'Discards the changes'],
+    ];
+  };
   frageLaeuft = true;
-  const wahl = await waehle(alt ? `Route "${alt.name}" was changed` : 'This route was changed', [
-    ...(alt ? [['save', 'Save', '', name !== alt.name ? `Overwrites the route, new name "${name}"` : 'Overwrites the saved route']] : []),
-    ['neu', 'Save new', '', alt ? `Keeps "${alt.name}" as it is and saves "${neuName}"` : `Saves "${neuName}"`],
-    ['weg', "Don't save", 'gefahr', 'Discards the changes'],
-  ]);
+  const { wahl, name: eingabe } = await waehleMitNamen(`Route "${altName}" was changed`, altName, knoepfe);
   frageLaeuft = false;
   if (!wahl) return null;
+  const name = eingabe || altName;
+  const neuName = freierName(name !== altName ? name : altName + ' new');
   const melde = t => { if (ansicht === 'home') zeigeStart(); else if (F === fahrt) fahrtStatus(t); };
   if (wahl === 'weg') {
     fahrt.geaendert = false;
-    if (F === fahrt) merkeAktiveFahrt(r, false);
+    if (F === fahrt) { merkeAktiveFahrt(r, false); zeigeSpeichern(); }
     return wahl;
   }
-  if (wahl === 'save' && name !== alt.name && routen.some(x => x !== alt && x.name === name)) { melde(`A route named "${name}" already exists`); return null; }
-  const daten = { stationen: kopie(r.stationen), punkte: kopie(r.punkte), linie: r.linie.slice(),
+  const daten = { stationen: kopie(r.stationen), punkte: kopie(r.punkte), linie: linieOhneUmleitung(fahrt),
     laenge_m: F === fahrt && F.gesamt ? Math.round(F.gesamt) : null, geaendert: new Date().toISOString() };
-  if (wahl === 'save') {
-    Object.assign(alt, daten, { name });
-    r.name = name;
+  if (wahl === 'save' && alt) {
+    Object.assign(alt, daten);
+    r.name = alt.name;
     delete vorab['r:' + r.id];
   } else {
+    const altId = r.id;
     r.id = uid();
     r.name = neuName;
     routen.push({ id: r.id, name: neuName, ...daten });
-    if (F === fahrt) setzeMessung(null);
+    // laufende Zeitmessung gehört ab jetzt zur neuen Route, nicht mehr zur alten
+    if (F === fahrt && M && M.id === altId) { M.id = r.id; setzeMessung(M); }
   }
   speichere('routen', routen);
   fahrt.geaendert = false;
-  if (F === fahrt) merkeAktiveFahrt(r, false);
+  if (F === fahrt) { merkeAktiveFahrt(r, false); zeigeMessknopf(); zeigeStatistik(); zeigeSpeichern(); }
   vorabStand = 0;
   melde(wahl === 'save' ? `Route "${r.name}" saved` : `New route "${r.name}" saved`);
   return wahl;
@@ -2294,36 +2923,26 @@ function zeigeStelle(ort, zoom) {
   setze();
   setTimeout(() => { if (F && !F.folgen) setze(); }, SCHIEBEN_MS + 60);
 }
-/** Suchtreffer im Kartenmodus: Karte dorthin, Nadel drauf, Options-Kasten klappt auf. */
-function zeigeOrtAufKarte(o) {
+/** Suchtreffer im Kartenmodus: Karte dorthin (springen), Nadel drauf, Options-Kasten klappt auf. */
+function zeigeOrtAufKarte(o, springen = true) {
   if (!F || !karte) return;
   beendeWahl(false);
   F.folgen = false;
   zielFolgteVorher = false;
   $('#zentrieren').hidden = false;
-  karte.jumpTo({ center: [o.lng, o.lat], zoom: Math.max(karte.getZoom(), 16.5) });
+  if (springen) karte.jumpTo({ center: [o.lng, o.lat], zoom: Math.max(karte.getZoom(), 16.5) });
   const Z = zielAnzeige();
   Z.setzeOrt(o);
   zeigePinOptionen(Z, { lat: o.lat, lng: o.lng, name: o.adresse && o.adresse !== o.name ? `${o.name}, ${o.adresse}` : o.name });
 }
 const istEntwurf = r => !!r && !r.id && (r.leer ? !!r.start : !r.frei);
-/** Suchkasten, Namensfeld und Hinweis der Karte auf den Stand bringen. */
+/** Suchkasten, Speichern-Symbol und Hinweis der Karte auf den Stand bringen. */
 function zeigePlan() {
   $('#kartensuche').hidden = !planAn || !F;
   zeigeBalken();
   zeigeOrte();
   if (!F) return;
-  const r = F.route;
-  // Namensfeld: Favorit in Arbeit · gespeicherte Route (umbenennen/ändern) · neue Route mit eigenem Start
-  const fuer = favEdit ? 'f:' + favEdit.f.id : r.id ? 'r:' + r.id : istEntwurf(r) && !r.ohneSpeichern ? 'neu' : null;
-  if (fuer !== namefeldFuer) {
-    namefeldFuer = fuer;
-    $('#namefeld').value = favEdit ? favEdit.f.name : r.id ? r.name : '';
-    $('#namefeld').placeholder = favEdit ? 'Favorite name' : 'Choose route name';
-  }
-  $('#routenname').hidden = !fuer;
-  $('#nameweg').hidden = fuer !== 'neu';
-  zeigeNameOk();
+  zeigeSpeichern();
   zeigeHinweis();
   zeigePunktMarken();
 }
@@ -2352,12 +2971,12 @@ function beginneEntwurf(start, zwischen, ziel) {
 const aenderbar = r => !r.frei && !r.leer && (!r.id || planAn);
 function setzeStart(ort) {
   const r = F.route;
-  if (aenderbar(r)) { r.ohneSpeichern = false; verschiebePunkt(0, ort); return; }
+  if (aenderbar(r)) { verschiebePunkt(0, ort); return; }
   if (r.id || r.leer) {
     // leere Karte – oder eine gespeicherte Route: die bleibt unverändert, es beginnt eine neue
     planAn = true;
     if (r.leer && r.ziel) { beginneEntwurf(ort, [], r.ziel); return; }     // Ziel stand schon: Route ist komplett
-    if (r.leer) { r.start = ort; r.ohneSpeichern = false; zeigePlan(); }
+    if (r.leer) { r.start = ort; zeigePlan(); }
     else { speichere('aktiveFahrt', null); beginne({ id: null, name: '', leer: true, frei: true, punkte: [], start: ort }); F.folgen = false; $('#zentrieren').hidden = false; }
     fahrtStatus('Start set – now pick a destination');
   } else beginneEntwurf(ort, r.zwischen || [], { ...r.ziel, name: r.name });
@@ -2377,77 +2996,82 @@ function setzeZiel(ort) {
   else if (aenderbar(r)) { if (!r.id) r.name = ort.name; verschiebePunkt(r.punkte.length - 1, ort); }
   else fahreZu(ort);      // leere Karte, freie Fahrt oder (beim normalen Fahren) gespeicherte Route: neue freie Fahrt
 }
-// Namensfeld: neue Route benennen (✓ speichert, ✕ blendet aus) · gespeicherte Route bzw. Favorit umbenennen/ändern
-// (✓ grau, solange nichts geändert ist; grün bei geändertem Namen oder geänderter Strecke/Lage; kein ✕)
-let namefeldFuer = null;
-function zeigeNameOk() {
-  if (!F) return;
-  const name = $('#namefeld').value.trim(), r = F.route;
-  const bereit = favEdit ? !!name && (name !== favEdit.f.name || favEdit.lat !== favEdit.f.lat || favEdit.lng !== favEdit.f.lng)
-    : r.id ? !!name && (name !== r.name || !!F.geaendert) : !!name;
-  $('#nameok').classList.toggle('bereit', bereit);
-  return bereit;
+// Speichern-Symbol (oben rechts unter der Suchbox): gespeicherte Route mit geänderter Strecke · verschobener Favorit.
+// Eine neue Route fragt einmal von selbst, sobald Start und Ziel stehen (frageNeueRoute).
+function zeigeSpeichern() {
+  const k = $('#speichern');
+  if (!F) { k.hidden = true; return; }
+  const r = F.route;
+  const favVerschoben = !!favEdit && (favEdit.lat !== favEdit.f.lat || favEdit.lng !== favEdit.f.lng);
+  k.hidden = !(favVerschoben || (!favEdit && r.id && !r.frei && F.geaendert));
 }
 /** Namen ohne Doppelte: hängt " new" an, bis er frei ist. */
 const freierName = name => { while (routen.some(x => x.name === name)) name += ' new'; return name; };
-/** ✓ im Planungsmodus bei einer gespeicherten Route. „Don't save“ stellt die gespeicherte Fassung wieder her. */
+/** Speichern-Symbol bei einer gespeicherten Route. „Don't save“ stellt die gespeicherte Fassung wieder her. */
 async function speichereRouteMitFrage() {
   const fahrt = F, id = F.route.id;
-  const wahl = await fragSpeichern(F, $('#namefeld').value);
+  const wahl = await fragSpeichern(F);
   if (!wahl || F !== fahrt) return;
   if (wahl === 'weg') {
     const alt = routen.find(x => x.id === id);
-    namefeldFuer = null;
     if (alt) bearbeiteRoute(alt);
     fahrtStatus('Changes discarded');
     return;
   }
-  $('#namefeld').value = F.route.name;
-  $('#namefeld').blur();
   zeigeMessknopf();
-  zeigeNameOk();
+  zeigeSpeichern();
 }
-$('#namefeld').addEventListener('input', zeigeNameOk);
-$('#namefeld').addEventListener('keydown', e => { if (e.key === 'Enter') $('#nameok').click(); });
-$('#nameok').onclick = () => {
-  const name = $('#namefeld').value.trim();
-  if (!F || !name) return;
-  const r = F.route;
-  if (favEdit) {
-    if (!zeigeNameOk()) return;
-    const f = favEdit.f;
-    Object.assign(f, { name, lat: favEdit.lat, lng: favEdit.lng, geaendert: new Date().toISOString() });
-    speichere('favoriten', favoriten);
-    delete vorab['f:' + f.id];
-    vorabStand = 0;
-    $('#namefeld').blur();
-    zeigeNameOk();
-    fahrtStatus(`Favorite "${name}" saved`);
-    return;
-  }
-  if (r.id) { if (zeigeNameOk()) speichereRouteMitFrage(); return; }
-  if (r.leer) { fahrtStatus('Pick a destination first'); return; }
-  if (!linieGueltig(r) || !F.linie) { fahrtStatus('Wait until the route is calculated'); return; }
-  if (routen.some(x => x.name === name)) { fahrtStatus(`A route named "${name}" already exists`); return; }
-  speichereNeueRoute(name);
-};
+/** Verschobener Favorit: Speicherdialog mit Namensfeld. „Don't save“ setzt den Stern an die alte Stelle zurück. */
+async function speichereFavoritMitFrage() {
+  const fe = favEdit;
+  if (!fe || frageLaeuft) return;
+  const f = fe.f;
+  frageLaeuft = true;
+  const { wahl, name } = await waehleMitNamen(`Favorite "${f.name}" was moved`, f.name,
+    n => [['save', 'Save', '', `Saves the new place as "${n || f.name}"`], ['weg', "Don't save", 'gefahr', 'Puts the favorite back where it was']],
+    'Favorite name');
+  frageLaeuft = false;
+  if (!wahl || favEdit !== fe) return;
+  if (wahl === 'weg') { fe.lat = f.lat; fe.lng = f.lng; zeigeFavMarke(); zeigeSpeichern(); fahrtStatus('Changes discarded'); return; }
+  Object.assign(f, { name: name || f.name, lat: fe.lat, lng: fe.lng, geaendert: new Date().toISOString() });
+  speichere('favoriten', favoriten);
+  delete vorab['f:' + f.id];
+  vorabStand = 0;
+  zeigeFavMarke();
+  zeigeSpeichern();
+  fahrtStatus(`Favorite "${f.name}" saved`);
+}
+$('#speichern').onclick = () => { if (!F) return; if (favEdit) speichereFavoritMitFrage(); else if (F.route.id) speichereRouteMitFrage(); };
+/** Neue Route (eigener Start und Ziel, noch nicht gespeichert): eine Frage „Speichern oder nicht“ mit dem Namen.
+ *  „Don't save“: auch beim Zurück nach Home wird nicht mehr gefragt. Nichts gewählt: Home fragt noch einmal. */
+async function frageNeueRoute(fahrt) {
+  const r = fahrt && fahrt.route;
+  if (!r || r.frei || r.leer || r.id || r.nichtFragen || frageLaeuft || !linieGueltig(r) || !fahrt.linie) return null;
+  frageLaeuft = true;
+  const vorschlag = freierName((r.name || '').trim() || 'Route');
+  const { wahl, name } = await waehleMitNamen('Save this route?', vorschlag, n => [
+    ['save', 'Save', '', `as "${freierName(n || vorschlag)}"`],
+    ['weg', "Don't save", 'gefahr', 'The route stays on the map until you start something else']]);
+  frageLaeuft = false;
+  if (!wahl || F !== fahrt || r.id) return null;
+  if (wahl === 'save') speichereNeueRoute(freierName(name || vorschlag));
+  else { r.nichtFragen = true; merkeAktiveFahrt(r, false); fahrtStatus('Route is not saved'); }
+  return wahl;
+}
 /** Geplante Route (eigener Start, noch nicht gespeichert) unter diesem Namen speichern. */
 function speichereNeueRoute(name) {
   const r = F.route;
   r.id = uid();
   r.name = name;
-  routen.push({ id: r.id, name, stationen: kopie(r.stationen), punkte: kopie(r.punkte), linie: r.linie.slice(),
+  routen.push({ id: r.id, name, stationen: kopie(r.stationen), punkte: kopie(r.punkte), linie: linieOhneUmleitung(F),
     laenge_m: Math.round(F.gesamt), geaendert: new Date().toISOString() });
   speichere('routen', routen);
   merkeAktiveFahrt(r, false);
   vorabStand = 0;
-  $('#namefeld').blur();
-  namefeldFuer = null;
   zeigePlan();
   zeigeMessknopf();
   fahrtStatus(`Route "${name}" saved`);
 }
-$('#nameweg').onclick = () => { if (!F) return; F.route.ohneSpeichern = true; $('#namefeld').blur(); zeigePlan(); fahrtStatus('Route is not saved'); };
 
 function beginne(route) {
   if (F) F.timer.forEach(t => { clearInterval(t); clearTimeout(t); });
@@ -2462,7 +3086,7 @@ function beginne(route) {
   zeigeStrasse('');
   $('#statistik').hidden = true;
   $('#warnung').hidden = true;
-  $('#ankunft').textContent = '--:--';
+  $('#ankunftzeit').textContent = '--:--'; $('#restzeit').textContent = '';
   leereEtatab(); $('#rest').textContent = route.leer ? 'No route yet' : 'Calculating …';
   fahrtStatus('');
   karteEinrichten();
@@ -2470,6 +3094,7 @@ function beginne(route) {
         angesagt: new Set(), pos: posUngefaehr ? null : letztePos, ziel: false, timer: [], rueckwegZeit: 0,
         startZeit: Date.now() };
   if (M && M.id !== route.id) setzeMessung(null);     // Messung gehört zu einer anderen Route
+  hereAngesagt = new Set();
   zeigeMessknopf();
   zeigePlan();
   richtungGlatt = null;
@@ -2510,7 +3135,17 @@ async function ladeGrundroute(fahrt, ungefaehr = false) {
   }
   try {
     let e;
-    if (fahrt.route.frei) e = await tomtom(fahrt.route.punkte, true, { ms });
+    if (fahrt.route.frei) {
+      e = await tomtom(fahrt.route.punkte, true, { ms, richtung: fahrt.ungefaehrStart ? null : fahrtRichtung(), alternativen: hereAn() ? 2 : 0 });
+      if (e.alternativen && e.alternativen.length) {
+        // Alternativen mit HERE bewerten; die gewählte braucht Anweisungen – die liefert TomTom auch für Alternativen
+        const best = await besteMitHere(e);
+        if (F !== fahrt || fahrt.ladeNr !== nr) return;
+        // andere Strecke gewählt: genau diese Linie mit Anweisungen und Verkehr nachrechnen
+        if (best !== e) e = await tomtom(null, true, { linie: best.linie, ms });
+        if (F !== fahrt || fahrt.ladeNr !== nr) return;
+      }
+    }
     else {
       // feste Route: Linie sicherstellen, dann GENAU diese Linie mit Anweisungen und Verkehr nachrechnen
       await sichereLinie(fahrt.route);
@@ -2522,6 +3157,9 @@ async function ladeGrundroute(fahrt, ungefaehr = false) {
     uebernehmeGrundroute(e);
     zeigePlan();
     zeigeEta(e);
+    hereNeueStrecke();
+    // neue Route steht zum ersten Mal: einmal von selbst fragen, ob sie gespeichert werden soll
+    if (!fahrt.route.id && !fahrt.route.frei && !fahrt.route.gefragt) { fahrt.route.gefragt = true; setTimeout(() => { if (F === fahrt) frageNeueRoute(fahrt); }, 400); }
     zeichneStau(e.linie, e.stau);
     // nur eigene Zwischenmeldungen („… recalculating …“) wegräumen, Ergebnis-Meldungen stehen lassen
     if (!F.pos) fahrtStatus(gpsText);
@@ -2576,14 +3214,17 @@ function abschnittEnden(j) {
 function zeigeEta(e, frisch = true) {
   if (frisch) { F.etaStand = new Date(); F.eta = e; F.etaOff = F.fortschritt || 0; }
   // gemessene mittlere Abweichung dieser Route (für die halbe Stunde des Fahrtbeginns), anteilig für den Rest
-  const zeit = Math.max(0, e.zeit + restKorrektur());
+  const mh = zeitMitHere(e);                 // TomTom, wo HERE live misst mit HERE gemischt
+  const zeit = Math.max(0, mh.zeit + restKorrektur());
   const basis = e.zeit === 0 ? Date.now() : F.etaStand.getTime();
   const plus = s => s >= 60 ? `<span class="stau">+${dauer(s)}</span>` : '';
   // kompakt: nur das Ziel, wie früher
-  $('#ankunft').textContent = uhr(new Date(basis + zeit * 1000));
-  $('#rest').innerHTML = `${dauer(zeit)} · ${km(e.laenge)}` + (e.verz >= 60 ? `<br><span class="stau">+${dauer(e.verz)} traffic</span>` : '');
+  // eine Zeile: links die Fahrdauer, rechts groß die Ankunft – darunter nur noch km und Stau (flacher Kasten)
+  $('#restzeit').textContent = dauer(zeit);
+  $('#ankunftzeit').textContent = uhr(new Date(basis + zeit * 1000));
+  $('#rest').innerHTML = km(e.laenge) + (mh.verz >= 60 ? ` · <span class="stau">+${dauer(mh.verz)} traffic</span>` : '');
   // ausgeklappt (Tipp auf den Kasten): Tabelle – Ziel, dann alle Stopps voraus, je Name, Ankunft, Dauer, km, Stau
-  const spalten = [{ ...zielInfo(), zeit, laenge: e.laenge, verz: e.verz, ziel: true }];
+  const spalten = [{ ...zielInfo(), zeit, laenge: e.laenge, verz: mh.verz, ziel: true }];
   for (const st of stoppsVoraus()) {
     const t = teilBis(e, F.punktOff[st.i] - (F.etaOff || 0), zeit);
     if (t) spalten.push({ ...st, ...t });
@@ -2732,7 +3373,7 @@ function fangeAufLinie(G, x, y, richtung, tempo) {
 // sondern beim ersten frischen, brauchbaren GPS-Signal direkt neu auf die Linie setzen (ohne Gleiten, ohne „Off route“).
 const NEU_EINORDNEN_MS = 25000;
 let wiederZeit = Date.now();
-window.weaselPause = () => { finger.clear(); if (F) F.pauseSeit = Date.now(); };
+window.weaselPause = () => { finger.clear(); if (F) F.pauseSeit = Date.now(); speichere('ansicht', ansicht); };
 window.weaselWieder = () => {
   wiederZeit = Date.now();
   if (!F || !F.pauseSeit) return;
@@ -2761,6 +3402,8 @@ window.weaselPosition = (lat, lng, gen, richtung, tempo, quelle = 'gps', alter =
   if (warUngefaehr || Date.now() - posGemerkt > 15000) { posGemerkt = Date.now(); speichere('letztePos', { lat, lng, zeit: posGemerkt }); }
   // Fahrzeiten zu den Favoriten brauchen die Position: bei der ersten bzw. ersten aktuellen neu rechnen
   if (warUngefaehr && !posUngefaehr) berechneVorab(true);
+  // verlässliche Fahrtrichtung auch ohne Fahrt merken – eine neue Route startet damit auf der richtigen Fahrbahn
+  if (quelle === 'gps' && tempo >= RICHTUNG_TEMPO && richtung >= 0 && !(gen > RICHTUNG_GEN)) richtungGut = { r: richtung, zeit: Date.now() };
   if (!F) return;
   // Route ab ungefährer Position berechnet: mit der ersten aktuellen Position neu rechnen, wenn sie woanders liegt
   if (F.ungefaehrStart && quelle !== 'alt') {
@@ -2773,9 +3416,9 @@ window.weaselPosition = (lat, lng, gen, richtung, tempo, quelle = 'gps', alter =
   const erste = !F.pos;
   F.pos = { lat, lng };
   if (F.wartetAufGps && !F.route.leer) { ladeGrundroute(F); return; }
-  aktualisiereRichtung(richtung, tempo);
+  aktualisiereRichtung(richtung, tempo, gen, lat, lng);
   tempoGlatt = tempoGlatt * 0.75 + Math.max(0, tempo || 0) * 0.25;   // Tempo für den automatischen Zoom
-  const roh = () => zeigeIch(lat, lng, tempo > 1.5 ? richtung : -1);
+  const roh = () => zeigeIch(lat, lng, -1);   // Richtung: die geglättete aus guten Messungen
   if (!F.linie) { roh(); folgeKamera(); return; }
 
   const [x, y] = xy(lat, lng);
@@ -2792,6 +3435,18 @@ window.weaselPosition = (lat, lng, gen, richtung, tempo, quelle = 'gps', alter =
       const g = fangeAufLinie(F, x, y, richtung, tempo);
       if (g.dist < n.dist - 15) n = g;
     }
+    // Sprung auf ein anderes Stück der Linie (Kreuzung, Kehre, Parallelstraße): erst nach 3 passenden Messungen
+    // glauben, solange gilt das nahe Stück um die bisherige Lage
+    const off = versatz(n), sprung = off - F.fortschritt > 80 || F.fortschritt - off > 40;
+    if (sprung && n.dist <= toleranz) {
+      F.sprung = F.sprung && Math.abs(F.sprung.off - off) < 60 ? { off, n: F.sprung.n + 1 } : { off, n: 1 };
+      if (F.sprung.n < 3) {
+        let j = F.idx;
+        while (j < letzter && F.kum[j] < F.fortschritt + 80) j++;
+        // passt auch das nahe Stück nicht, zählt das Signal als Messung neben der Linie
+        n = naechster(x, y, F.xy, Math.max(0, F.idx - 5), Math.max(j, Math.min(letzter, F.idx + 1)));
+      } else F.sprung = null;
+    } else F.sprung = null;
   }
   if (F.neuBerechnung) { roh(); return; }
   if (neu) {
@@ -2835,6 +3490,7 @@ window.weaselPosition = (lat, lng, gen, richtung, tempo, quelle = 'gps', alter =
     } else if (Date.now() - F.rueckwegZeit > RUECKWEG_INTERVALL_MS) berechneRueckweg();
   } else {
     ansagen();
+    hereAnsage();
   }
 
   aktualisiereStrasse();
@@ -3004,29 +3660,45 @@ function zurueckAufRoute() {
   sprich('Back on route.');
 }
 
-/** Weg zurück auf die Route mit voller Führung: zu einem Punkt ~150 m vor der Stelle, an der die
- *  Route verlassen wurde. Die geplante Route selbst bleibt unverändert. */
+/** Weg zurück auf die Route mit voller Führung – nicht stur zur Stelle, an der man sie verlassen hat, sondern zum
+ *  günstigsten Punkt der restlichen Route: Kandidaten alle 300 m (bis 6 km, nicht über den nächsten Stopp hinaus), die
+ *  drei nächsten werden bei TomTom gerechnet, es gewinnt Rückweg + Restroute ab dort. Wer dort gegen die
+ *  Fahrtrichtung der Route ankäme, zahlt 2 min Aufschlag. Die geplante Route selbst bleibt unverändert. */
 async function berechneRueckweg() {
   if (!F.pos || F.rueckLaeuft) return;
   F.rueckwegZeit = Date.now();
   F.rueckLaeuft = true;
-  const fahrt = F;
-  // Ziel auf der festen Linie: ein Stück hinter der Stelle, an der man sie verlassen hat – oder, wenn man
-  // noch gar nicht auf ihr war, hinter dem Punkt der Linie, der der aktuellen Position am nächsten liegt
+  const fahrt = F, pos = F.pos;
+  // ab hier darf eingefädelt werden: hinter der Stelle, an der man die Route verlassen hat – oder, wenn man noch gar
+  // nicht auf ihr war, hinter dem Punkt der Linie, der der aktuellen Position am nächsten liegt
   let abOff = F.fortschritt;
   if (F.fortschritt < 50) {
-    const [x, y] = xy(F.pos.lat, F.pos.lng);
+    const [x, y] = xy(pos.lat, pos.lng);
     abOff = versatz(naechster(x, y, F.xy, 0, F.xy.length - 1));
   }
-  const zielOff = Math.min(abOff + 150, F.gesamt);
-  let i = F.kum.findIndex(k => k >= zielOff);
-  if (i < 0) i = F.linie.length - 1;
-  const ziel = { lat: F.linie[i][0], lng: F.linie[i][1] };
+  let bis = Math.min(F.gesamt, abOff + 6000);
+  for (let i = 1; F.punktOff && i < F.punktOff.length - 1; i++) if (istStopp(i) && F.punktOff[i] > abOff + 30) { bis = Math.min(bis, F.punktOff[i]); break; }
+  const kand = [];
+  for (let o = Math.min(abOff + 150, F.gesamt); o <= bis + 1; o += 300) kand.push(o);
+  if (!kand.length) kand.push(F.gesamt);
+  const wahl = kand.map(o => ({ o, p: punktAuf(o) })).sort((a, b) => abstandM(pos, a.p) - abstandM(pos, b.p)).slice(0, 3);
+  const sProM = F.zeit && F.gesamt ? F.zeit / F.gesamt : 1 / 11;
   try {
-    const e = await tomtom([F.pos, ziel], true);
+    const erg = await Promise.allSettled(wahl.map(k => tomtom([pos, k.p], true, { richtung: fahrtRichtung() })));
     if (F !== fahrt || !F.abseits) return;
-    F.rueck = baueFuehrung(e);
-    setzeDaten('rueck', linieGeo(e.linie));
+    let best = null;
+    erg.forEach((x, k) => {
+      if (x.status !== 'fulfilled' || x.value.linie.length < 2) return;
+      const e = x.value, L = e.linie, a = L[Math.max(0, L.length - 4)], z = L[L.length - 1];
+      const [ax, ay] = xy(a[0], a[1]), [zx, zy] = xy(z[0], z[1]);
+      const an = (Math.atan2(zx - ax, zy - ay) * 180 / Math.PI + 360) % 360;
+      const gegen = Math.abs(((an - richtungAuf(wahl[k].o) + 540) % 360) - 180) > 100;
+      const kosten = e.zeit + (F.gesamt - wahl[k].o) * sProM + (gegen ? 120 : 0);
+      if (!best || kosten < best.kosten) best = { kosten, e };
+    });
+    if (!best) return;
+    F.rueck = baueFuehrung(best.e);
+    setzeDaten('rueck', linieGeo(best.e.linie));
     ansagen(F.rueck, true);
   } catch { /* nächster Versuch beim nächsten GPS-Signal bzw. Intervall */ }
   finally { fahrt.rueckLaeuft = false; }
@@ -3038,9 +3710,11 @@ function beendeFahrt() {
   F = null;
   speichere('aktiveFahrt', null);
   setzeMessung(null);
+  hereStoerungen = []; hereSperren = []; zeigeStoerungen();
   $('#statistik').hidden = true;
   $('#kartensuche').hidden = true;
   planAn = false;
+  loescheTrefferMarken();
   zeigeStart();
   if (fahrt && fahrt.geaendert) fragSpeichern(fahrt);
 }
@@ -3052,7 +3726,7 @@ function zurFahrt() {
   if (!a) { zeigeStart(); return; }
   if (a.typ === 'entwurf' && a.punkte && a.punkte.length >= 2) {
     planAn = true;
-    beginne({ id: null, name: a.name, stationen: a.stationen, punkte: a.punkte, linie: a.linie || null });
+    beginne({ id: null, name: a.name, stationen: a.stationen, punkte: a.punkte, linie: a.linie || null, nichtFragen: !!a.nichtFragen });
   } else if (a.typ === 'route') {
     const r = routen.find(x => x.id === a.id);
     if (r && a.geaendert && a.punkte && a.punkte.length >= 2) starteFahrt({ ...r, punkte: a.punkte, stationen: a.stationen, linie: a.linie || null }, true);
@@ -3176,7 +3850,8 @@ function zeigeStatistik(oeffnen = false, hinweis = '') {
     $('#statzeit').textContent = '– min';
     $('#statdiff').textContent = hinweis || 'Press ▶ to measure this drive';
   }
-  $('#statanwenden').disabled = !M;
+  $('#statanwenden').disabled = !M || messungFremd();
+  if (M && messungFremd()) $('#statdiff').insertAdjacentHTML('beforeend', '<span> · route changed – save it as a new route to keep this time</span>');
   // je halbe Stunde des Starts eine Zeile mit dem Mittelwert
   const werte = fahrzeiten[F.route.id] || {};
   const slots = Object.keys(werte).filter(k => werte[k].length).sort();
@@ -3189,8 +3864,10 @@ function zeigeStatistik(oeffnen = false, hinweis = '') {
 }
 setInterval(() => { if (F && !$('#statistik').hidden) zeigeStatistik(); }, 5000);
 
+/** Strecke unterwegs geändert, aber noch nicht als eigene Route gespeichert: die Zeit gehört nicht zur alten Route. */
+const messungFremd = () => !!(M && F && F.geaendert && M.id === F.route.id);
 $('#statanwenden').onclick = () => {
-  if (!M || !F) return;
+  if (!M || !F || messungFremd()) return;
   // neuer Wert = echte Zeit (bisher + Rest) minus Vorhersage von TomTom; angezeigt wird später der Mittelwert
   // später begonnen: die Abweichung auf dem gemessenen Teil anteilig auf die ganze Strecke hochrechnen
   // (höchstens ×4 – auf ganz kurzen Stücken wäre das nur Rauschen)
@@ -3305,22 +3982,18 @@ async function nachHause() {
     const wahl = await fragSpeichern(fahrt);
     if (!wahl || F !== fahrt) return;
   }
-  // neue Route mit eigenem Start und Ziel, noch nicht gespeichert: Speichern anbieten (einmal).
+  // verschobener Favorit: speichern oder zurücksetzen
+  if (fahrt && favEdit && (favEdit.lat !== favEdit.f.lat || favEdit.lng !== favEdit.f.lng) && !frageLaeuft) {
+    const fe = favEdit;
+    await speichereFavoritMitFrage();
+    if (favEdit !== fe || favEdit.lat !== favEdit.f.lat || favEdit.lng !== favEdit.f.lng) return;
+  }
+  // neue Route mit eigenem Start und Ziel, noch nicht gespeichert: Speichern anbieten – außer es hieß schon „Don't save“.
   // Eine freie Fahrt ab der aktuellen Position wird nie zum Speichern angeboten.
   const r = fahrt && fahrt.route;
   if (r && !r.frei && !r.leer && !r.id && !r.nichtFragen && linieGueltig(r) && fahrt.linie && !frageLaeuft) {
-    const feld = $('#namefeld').value.trim();
-    frageLaeuft = true;
-    const wahl = await waehle('Save this route?', [
-      ['save', 'Save', '', feld ? `as "${freierName(feld)}"` : 'You choose the name next'],
-      ['weg', "Don't save", 'gefahr', 'The route stays on the map until you start something else']]);
-    frageLaeuft = false;
+    const wahl = await frageNeueRoute(fahrt);
     if (!wahl || F !== fahrt) return;
-    if (wahl === 'save') {
-      const name = feld || (prompt('Route name:', r.name || '') || '').trim();
-      if (!name) return;
-      speichereNeueRoute(freierName(name));
-    } else r.nichtFragen = true;
   }
   zeigeStart();
 }
@@ -3375,7 +4048,7 @@ function schaltePlan() {
   planAn = !planAn;
   if (!planAn) {
     const fav = !!favEdit;
-    beendeWahl(); beendeFavEdit(); namefeldFuer = null;
+    beendeWahl(); beendeFavEdit();
     if (F.linie && !fav) {
       // Planung zu, Strecke steht: in den Fahrmodus (geneigt, Karte folgt), ohne Speicher-Abfrage
       fahrModus();
@@ -3597,54 +4270,83 @@ function bauePinBox() {
   if (!Z || !F) return;
   const box = Z.info, mitRoute = !!F.linie && !F.route.leer;
   box.classList.add('offen');
-  box.innerHTML = '<div class="adr" translate="no"></div><div class="vorschau"></div><div class="knoepfe">' +
+  box.innerHTML = '<div class="adrzeile"><div class="adr" translate="no"></div>' +
+    '<button class="google" data-a="google" title="Search on Google (opening hours, website)">' + GOOGLE_SVG + '</button></div>' +
+    '<div class="vorschau"></div><div class="knoepfe">' +
     '<button class="start" data-a="start">◉ Start</button><button class="ziel" data-a="ziel">⚑ Destination</button>' +
     (mitRoute ? '<button class="anker" data-a="anker">＋ Anchor</button><button class="stopp" data-a="stopp">● Stop</button>' : '') +
     '<button class="meid" data-a="meid"><i class="ausruf">!</i> Avoid</button><button class="park" data-a="park">P Parking</button>' +
     `<button class="fav breit" data-a="fav"><i>★</i> ${favEdit ? 'Move favorite here' : 'Favorite'}</button></div>`;
   box.querySelector('.adr').textContent = Z.ort.name;
-  box.querySelector('.vorschau').textContent = Z.vorschauText || '';
   box.hidden = false;
-  Z.lege();
+  maleVorschau(Z);
   pinVorschau(Z);
   box.querySelectorAll('button').forEach(k => k.onclick = () => {
     const o = Z.ort, a = k.dataset.a;
+    if (a === 'google') { sucheBeiGoogle(o); return; }      // Box bleibt offen
     if (a === 'fav') {
-      if (favEdit) { favEdit.lat = o.lat; favEdit.lng = o.lng; zeigeFavMarke(); zeigeNameOk(); schliesseZielOptionen(false); }
+      if (favEdit) { favEdit.lat = o.lat; favEdit.lng = o.lng; zeigeFavMarke(); zeigeSpeichern(); schliesseZielOptionen(false); }
       else if (merkeFavorit(o)) schliesseZielOptionen();
       return;
     }
     schliesseZielOptionen(a !== 'start' && a !== 'ziel');
-    ({ start: setzeStart, ziel: setzeZiel, meid: meideStrasse, park: parkeHier, anker: x => fuegeAnkerInFahrt(x),
-      stopp: x => fuegeAnkerInFahrt(x, null, true) })[a](o);
+    const j = Z.abschnitt != null ? Z.abschnitt : null;     // von der gezogenen Linie: genau dieser Abschnitt
+    ({ start: setzeStart, ziel: setzeZiel, meid: meideStrasse, park: parkeHier, anker: x => fuegeAnkerInFahrt(x, j),
+      stopp: x => fuegeAnkerInFahrt(x, j, true) })[a](o);
   });
+}
+const GOOGLE_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 L17 7 M9 7 H17 V15" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+/** Ort im Browser bei Google suchen: Name bzw. Geschäft + Adresse (Öffnungszeiten, Website, Kontakt zeigt Google). */
+function sucheBeiGoogle(o) {
+  const text = /^Map point -?\d/.test(o.name || '') ? `${o.lat.toFixed(6)},${o.lng.toFixed(6)}` : o.name;
+  location.href = 'https://www.google.com/search?q=' + encodeURIComponent(text);   // Java öffnet den Browser
+}
+/** +/− Zeit mit Vorzeichen: „+4 min“, „−1 h 05“, „±0 min“. */
+const umwegZeit = s => { const m = Math.round(s / 60); return (m > 0 ? '+' : m < 0 ? '−' : '±') + dauer(Math.abs(m) * 60); };
+/** Umweg bzw. Fahrzeit in die Pin-Box schreiben: Z.vorschau = { diff (s), dm (m) } oder { text }. */
+function maleVorschau(Z) {
+  const el = zielOffen === Z && Z.info.querySelector('.vorschau');
+  if (!el) return;
+  const v = Z.vorschau;
+  el.innerHTML = '';
+  if (v && v.text) el.textContent = v.text;
+  else if (v && v.diff != null) {
+    const m = Math.round(v.diff / 60), dk = v.dm / 1000;
+    el.innerHTML = `<span>Via this point</span> <b class="diff ${m > 0 ? 'plus' : m < 0 ? 'minus' : 'null'}">${umwegZeit(v.diff)}</b>` +
+      ` <span>· ${dk >= 0 ? '+' : '−'}${dez(Math.abs(dk).toFixed(1))} km</span>`;
+  } else if (Z.eigeneVorschau) el.textContent = '…';
+  Z.lege();
 }
 /** Vorhersage im Kasten: mit Route der Umweg über diesen Punkt, ohne Route die Fahrt von hier dorthin. */
 async function pinVorschau(Z) {
-  if (Z.vorschauLaeuft || Z.vorschauText != null) return;
+  if (Z.eigeneVorschau || Z.vorschauLaeuft || Z.vorschau !== undefined) return;
   Z.vorschauLaeuft = true;
   const o = Z.ort;
-  let text = '';
+  let v = null;
   try {
     if (F.linie && !F.route.leer) {
       const P = F.route.punkte, j = besterAbschnitt(P, o, !F.route.frei);
       const [alt, neu] = await Promise.all([tomtom([P[j], P[j + 1]], false), tomtom([P[j], o, P[j + 1]], false)]);
-      const dk = (neu.laenge - alt.laenge) / 1000;
-      text = `Via this point: ${minuten(neu.zeit - alt.zeit)} · ${dk >= 0 ? '+' : '−'}${Math.abs(dk).toFixed(1)} km`;
+      v = { diff: neu.zeit - alt.zeit, dm: neu.laenge - alt.laenge };
     } else if (letztePos && !posUngefaehr) {
       const e = await tomtom([letztePos, o], false);
-      text = `From here: ${dauer(e.zeit)} · ${km(e.laenge)}`;
+      v = { text: `From here: ${dauer(e.zeit)} · ${km(e.laenge)}` };
     }
   } catch { /* ohne Vorhersage */ }
-  Z.vorschauText = text;
+  Z.vorschau = v;
   Z.vorschauLaeuft = false;
-  const el = zielOffen === Z && Z.info.querySelector('.vorschau');
-  if (el) { el.textContent = text; Z.lege(); }
+  maleVorschau(Z);
 }
 
 let zielBricht = null;      // bricht das gerade laufende Zielen ab (zweiter Finger)
 function richteZielEin() {
   // Tipp daneben oder Karte verschieben schließt die Optionen
+  // Tipp irgendwo außerhalb der Pin-Box (auch Suchleiste, Knöpfe, Kästen) schließt sie ebenfalls
+  document.addEventListener('pointerdown', e => {
+    if (!zielOffen || Date.now() - zielOffen.seit < 300 || zielOffen.info.contains(e.target)) return;
+    if (!$('#menue').hidden) return;                     // Dialog darüber (z. B. Favoritenname)
+    schliesseZielOptionen();
+  }, true);
   karte.on('click', () => { if (zielOffen && Date.now() - zielOffen.seit > 400) schliesseZielOptionen(); });
   karte.on('movestart', e => { if (zielOffen && e.originalEvent) schliesseZielOptionen(); });
   // Bildgröße ändert sich (Tastatur klappt zu): der offene Kasten bleibt bei seiner Nadel
@@ -3746,7 +4448,8 @@ window.weaselZurueck = () => {
   return false;
 };
 
-zeigeStart();
+// nach dem Neuanlegen durch Android: dort weitermachen, wo man war (Karte mit der Fahrt bzw. Home)
+if (WIEDER && lade('ansicht', 'home') === 'fahrt' && lade('aktiveFahrt', null)) zurFahrt(); else zeigeStart();
 
 // ------------------------------------------------------------ Suchleiste auf der Karte wegwischen
 // Nach links, rechts oder oben wischen blendet die Leiste aus (Planung zu, Karte bleibt wie sie ist).
@@ -3784,7 +4487,7 @@ zeigeStart();
         zurueck();
         if (!F || !planAn) return;
         planAn = false;
-        beendeWahl(); beendeFavEdit(); namefeldFuer = null;
+        beendeWahl(); beendeFavEdit();
         zeigePlan();
       }, 170);
     };

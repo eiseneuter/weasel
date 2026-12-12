@@ -513,9 +513,10 @@ body.ohne-namen .markname, body.ohne-namen .meidtext { display: none !important;
 .maplibregl-marker.fern { visibility: hidden; pointer-events: none; }
 /* unten nur noch Home | Zeitkasten | Neigung; im Kasten links klein die Uhrzeit, rechts groß die Ankunft */
 #oben { left: 76px; right: 76px; display: grid; grid-template-columns: auto 1fr; align-items: center; column-gap: 8px; padding: 6px 8px; min-height: 56px; }
-#jetzt { grid-row: 1 / 3; align-self: stretch; display: flex; flex-direction: column; justify-content: center; padding-right: 8px;
-         border-right: 1px solid rgba(255, 255, 255, .22); color: #a9c3c7; font-size: 15px; font-weight: 600; line-height: 1.2; }
-#jetzt small { font-size: 11px; font-weight: 500; }
+#jetzt { grid-row: 1 / 3; align-self: stretch; display: flex; flex-direction: column; justify-content: center; align-items: center;
+         padding: 0 10px 0 4px; border-right: 1px solid rgba(255, 255, 255, .22); color: #c4d6d9; font-size: 21px; font-weight: 700;
+         line-height: 1.1; text-align: center; }
+#jetzt small { font-size: 11px; font-weight: 500; line-height: 1.2; }
 #fahrt.dunkel #jetzt { color: #47666c; border-right-color: rgba(0, 0, 0, .2); }
 #fahrt.etabreit #oben { display: block; }
 #fahrt.etabreit #jetzt { display: none; }
@@ -538,3 +539,71 @@ body.ohne-namen .markname, body.ohne-namen .meidtext { display: none !important;
 .trefferliste .weit { flex: none; display: flex; flex-direction: column; align-items: flex-end; justify-content: center; gap: 2px; padding: 4px 6px;
                background: transparent; border-radius: 0; color: #d4e2e4; font-size: 13px; line-height: 1.2; white-space: nowrap; }
 .trefferliste .weit i { font: 700 11px/1.35 system-ui, sans-serif; background: #1e6fe8; color: #fff; border-radius: 6px; padding: 0 5px; }
+
+/* ---------------- Runde 63 */
+/* Zeitkasten flacher: links die Fahrdauer, rechts groß die Ankunft – in einer Zeile; darunter km und Stau */
+#ankunft { display: flex; align-items: baseline; justify-content: center; gap: 9px; white-space: nowrap; }
+#restzeit { font-size: 16px; font-weight: 700; color: #d4e2e4; }
+#restzeit:empty { display: none; }
+#fahrt.dunkel #restzeit { color: #33545b; }
+#rest { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Speichern-Symbol: oben rechts unter der Suchbox, nur bei ungespeicherten Änderungen */
+#speichern { align-self: flex-end; width: 50px; height: 50px; padding: 0; border-radius: 50%; background: #c46a32; color: #fff;
+             box-shadow: 0 2px 8px rgba(0,0,0,.35); }
+#speichern[hidden] { display: none; }
+#speichern svg { width: 26px; height: 26px; display: block; margin: auto; }
+/* Speicherdialog: Namensfeld unter dem Titel */
+#menue .menuename { width: 100%; box-sizing: border-box; margin: 0 0 4px; padding: 11px 12px; border: 0; border-radius: 10px;
+                    background: #0f2a30; color: #fff; font-size: 17px; }
+/* Pin-Box: Stopp mit eigener Farbe (Parken ist blau), Google-Knopf neben der Adresse, Umweg hervorgehoben */
+.zielinfo .stopp { background: #7b3fc4; }
+.zielinfo .adrzeile { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 9px; }
+.zielinfo .adrzeile .adr { flex: 1; min-width: 0; margin: 0; }
+.zielinfo .google { flex: none; width: 34px; height: 34px; padding: 0; border-radius: 50%; background: #24525b; color: #fff; margin: -4px -4px 0 0; }
+.zielinfo .google svg { width: 18px; height: 18px; display: block; margin: auto; }
+.zielinfo .vorschau { color: #d4e2e4; }
+.zielinfo .vorschau .diff { display: inline-block; font-size: 17px; font-weight: 800; padding: 1px 7px; border-radius: 7px; background: #0f2a30; }
+.zielinfo .vorschau .diff.plus { color: #ffb27a; }
+.zielinfo .vorschau .diff.minus { color: #6ee7a0; }
+.zielinfo .vorschau .diff.null { color: #fff; }
+/* Allgemeine Suche: Lupe in der Suchleiste, Treffer als grüne Nadeln */
+.suchfeldbox .suchlos { background: #1f9d4c; color: #fff; }
+.suchfeldbox .suchlos svg { width: 22px; height: 22px; display: block; margin: auto; }
+.suchfeldbox .suchlos[hidden] { display: none; }
+.treffermarke { width: 28px; height: 38px; cursor: pointer; filter: drop-shadow(0 2px 3px rgba(0,0,0,.45)); }
+.treffermarke svg { width: 28px; height: 38px; display: block; }
+.zielinfo .vorschau span { white-space: nowrap; }
+
+/* Runde 64: Trefferliste rollt ohne sichtbaren Balken */
+.trefferliste { scrollbar-width: none; overscroll-behavior: contain; }
+.trefferliste::-webkit-scrollbar { display: none; }
+
+/* ---------------- Runde 66: HERE */
+/* Hilfe zum HERE-Schlüssel: wie beim TomTom-Schlüssel */
+#hereinfo { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); width: 34px; height: 34px; padding: 0;
+            border-radius: 50%; background: #24525b; color: #fff; font: italic 800 18px/34px Georgia, serif; }
+#hereinfo.aktiv { background: #c46a32; }
+#herehilfe { background: #0f2a30; border-radius: 10px; padding: 10px 12px; font-size: 14px; line-height: 1.4; margin-top: -4px; }
+#herehilfe[hidden] { display: none; }
+#herehilfe p { margin: 0 0 4px; }
+#herehilfe ol { margin: 0 0 8px; padding-left: 20px; }
+#herehilfe a { display: inline-block; color: #fff; background: #c46a32; border-radius: 10px; padding: 8px 14px; font-weight: 700; text-decoration: none; }
+/* Störungen von HERE an der Route: im Stil der anderen Marken */
+.stoermarke { width: 28px; height: 28px; cursor: pointer; filter: drop-shadow(0 1px 3px rgba(0,0,0,.5)); }
+.stoermarke svg { width: 28px; height: 28px; display: block; }
+
+/* ---------------- Runde 67: Symbole auf der Karte 30 % kleiner. Die Greiffläche bleibt etwa gleich groß:
+   bei Start/Stopp/Ziel und Ankern ist der äußere Kasten die Fläche, sonst ein unsichtbarer Rand (::after). */
+.buchstabe b { width: 21px; height: 21px; border-width: 2px; font-size: 11px; line-height: 17px; }
+.buchstabe .markname { left: calc(50% + 9px); }
+.ankerpunkt i { width: 11px; height: 11px; border-width: 2px; }
+.favmarke { width: 28px; height: 28px; border-width: 2px; font-size: 17px; line-height: 24px; }
+.parkmarke { width: 24px; height: 24px; border-radius: 6px; border-width: 2px; font-size: 16px; line-height: 20px; }
+.meidmarke { width: 20px; height: 20px; border-width: 2px; }
+.meidmarke .zeichen { font-size: 13px; }
+.meidmarke .meidtext { left: 22px; }
+.meidmarke .meidlaenge { bottom: 26px; }
+.favmarke::after, .parkmarke::after, .meidmarke::after, .stoermarke::after, .treffermarke::after { content: ''; position: absolute; inset: -7px; }
+.stoermarke, .treffermarke { position: relative; }
+.stoermarke, .stoermarke svg { width: 20px; height: 20px; }
+.treffermarke, .treffermarke svg { width: 20px; height: 27px; }

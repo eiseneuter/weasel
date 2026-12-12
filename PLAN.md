@@ -365,3 +365,46 @@ Ziel: den Edit-Screen (Planer) schrittweise ersetzen; die PC-App bleibt außen v
 - Hell/dunkel und Zahnrad (Home → Einstellungen) sitzen in der Suchbox. Unten nur noch Home | Zeitkasten | Neigung. Im Zeitkasten links klein „Now“ mit Uhrzeit; ohne Werte klappt er nicht auf.
 - „Nur fahrrelevante Orte“ gilt auch bei offener Suchbox. Gesetzte Symbole erscheinen beim Fahren in 3D erst ab 600 m.
 - Suchlisten: Luftlinie ab hier, „on route“ bei höchstens 150 m neben der noch offenen Strecke.
+
+## Runde 61 (09.12.2026)
+- Uhrzeit im Zeitkasten größer (21 px) und mittig im linken Feld.
+- Geänderte Route unter neuem Namen speichern: Die Frage bietet zuerst „Save new“ an (alte Route bleibt), „Overwrite“ überschreibt die alte unter ihrem bisherigen Namen. Eine laufende Zeitmessung zieht zur neuen Route um.
+- Strecke unterwegs geändert und noch nicht als neue Route gespeichert: „Apply to route“ ist gesperrt, mit Hinweis – die Zeit zählt nicht für die alte Route.
+
+## Runde 62 (11.12.2026)
+- Freie Fahrt: TomTom bekommt die Fahrtrichtung (`vehicleHeading`) aus der letzten verlässlichen Messung (ab 2,5 m/s, Genauigkeit ≤ 20 m, höchstens 30 s alt), auch wenn sie vor dem Start der Fahrt gemessen wurde.
+- Rückweg zur Route: nicht mehr stur 150 m hinter der Verlassstelle. Kandidaten alle 300 m auf der restlichen Route (bis 6 km, nicht über den nächsten Stopp hinaus), die drei nächsten werden gerechnet, es gewinnt Rückweg + Restroute (Ankunft gegen die Fahrtrichtung: +2 min). Bei jeder Neuberechnung neu gewählt.
+- Ruhigere Richtung: GPS-Richtung zählt erst ab 2,5 m/s und Genauigkeit ≤ 20 m, sonst Richtung aus der Bewegung (≥ 15 m zwischen zwei Positionen), sonst bleibt die letzte. Kamera dreht höchstens 45°/s abseits der Linie (Wackler unter 8° ignoriert), 90°/s auf der Linie.
+- Sprung auf ein anderes Stück der Linie (> 80 m vor, > 40 m zurück) erst nach 3 passenden Messungen.
+- GPS-Mitschnitt (Einstellung „Record GPS log“, Standard an): Java schreibt jede rohe Messung nach Android/data/app.weasel/files/gps/JJJJ-MM-TT.csv, Dateien älter als 14 Tage werden gelöscht. Nur lokal, nie ins Repo.
+
+## Runde 63 (12.12.2026)
+- Zeitkasten flacher: Fahrdauer links in der Zeile der Ankunft, darunter nur km und Stau in einer Zeile.
+- Namensfeld in der Suchbox entfällt. Neue Route (eigener Start und Ziel): sobald sie zum ersten Mal berechnet ist, eine Frage „Save this route?“ mit Namensfeld; „Don't save“ fragt auch beim Zurück nach Home nicht mehr (bleibt beim Neustart erhalten).
+- Geänderte gespeicherte Route: Speichern-Symbol oben rechts unter der Suchbox. Tipp darauf (oder Home, Ankunft, Ende der Fahrt) öffnet den Speicherdialog mit Namensfeld: gleicher Name → „Save“ überschreibt, neuer Name → zuerst „Save new“ (alte bleibt), „Overwrite“ behält den alten Namen. Ein verschobener Favorit nutzt dasselbe Symbol.
+- Blaue Linie ziehen setzt keinen Anker mehr: Nach dem Loslassen bleibt die gestrichelte Strecke stehen, die Pin-Box zeigt den Umweg hervorgehoben (+/− Zeit, km). „Anchor“ bzw. „Stop“ setzt den Punkt in genau diesem Abschnitt; Tipp daneben verwirft Box, Vorschau und Nadel.
+- Pin-Box: „Stop“ violett (Parken bleibt blau). Neben der Adresse ein ↗-Knopf: Google-Suche nach Name + Adresse im Browser.
+- Allgemeine Suche: Lupe in der Kartensuchleiste (oder Enter) sucht alle Treffer im Umkreis von 10 km (ohne GPS um die zuletzt bekannte Position, höchstens 100, nächste zuerst). Treffer als grüne Nadeln, die Karte zeigt sie unterhalb der offenen Liste. Tipp auf eine Nadel öffnet die Pin-Box. Die Nadeln bleiben beim Einklappen der Suchbox; ✕ im Suchfeld, „+“ oder das Ende der Fahrt räumen sie weg.
+
+## Runde 64 (12.12.2026)
+- Suchliste: bis 20 Treffer beim Tippen (vorher 6), rollt ohne sichtbaren Balken.
+- Kartensuchleiste: Lupe direkt neben dem Feld, ✕ ganz rechts.
+- Pin-Box schließt bei jedem Tipp außerhalb der Box (auch Suchleiste, Knöpfe, Zeitkasten).
+
+## Runde 65 (12.12.2026)
+- Route verschwand nach App-Wechsel: Android beendet die App im Hintergrund, beim Zurückkehren lud die Seite neu und löschte die aktive Fahrt (gewollt nur beim echten Neustart). Jetzt meldet Java ein Neuanlegen (`?wieder=1`, bei gespeichertem Zustand), die Seite holt die Fahrt zurück und öffnet wieder die Karte, wenn man dort war. Abgestürzter Seiten-Prozess (`onRenderProcessGone`) legt die Ansicht neu an statt die App zu beenden. Mehr Konfig-Änderungen (Dichte, Schrift, Tastatur …) führen nicht mehr zum Neuanlegen.
+
+## Runde 66 (12.12.2026) – HERE als zweite Verkehrsquelle
+- Einstellungen: Schalter „HERE traffic data“ und Feld für den HERE-Schlüssel mit Kurzanleitung (Anmeldung verlangt Kreditkarte oder PayPal, Nutzung bleibt im Gratiskontingent). Aus oder ohne Schlüssel: alles wie bisher nur mit TomTom.
+- TomTom bleibt die Grundlage (Karte, Route, Ansagen). Abrufe nur auf der Karte: HERE-Verkehrsfluss alle 2 min, Störungen alle 5 min, je im Korridor der nächsten 15 km (Flexible Polyline, ausgedünnt). Neue Strecke: höchstens alle 30 s neu abrufen.
+- Stau-Linie: HERE-Werte werden auf die Linie gelegt (≤ 15 m, gleiche Richtung, 10-m-Stücke). Nur HERE-Live-Werte (confidence ≥ 0,7) zählen: beide Stau → der stärkere; nur HERE deutlich (orange/rot) → Abschnitt verlängert bzw. neu; nur TomTom ab orange, HERE live frei → eine Stufe heller; gesperrt → dunkelrot. Gleiches Design, keine neuen Zahlen.
+- Ankunftszeit: je Stück, wo HERE live misst, Mitte aus TomTom-Verzögerung und HERE-Verzögerung (HERE nur auf echten Stau-Stücken). Danach wie bisher die eigene Messkorrektur.
+- Störungen (Sperrung, Unfall, Baustelle ab „major“, Gefahr) als Marken an der Route; Tipp zeigt die Beschreibung. Sperrung oder Unfall in den nächsten 2 km wird einmal angesagt.
+- Routing: HERE-Sperrungen sind vorübergehende Sperrflächen (wie „Avoid“) für freie Fahrten, Rückweg und Vorschauen – nie für Strecken, die gespeichert werden. Feste Route: betroffene Abschnitte vor uns werden nur für diese Fahrt umgeleitet (Ansage einmal je Sperrung); gespeichert wird immer das Original, das zurückkommt, sobald die Sperrung weg ist.
+- Freie Fahrt: TomTom liefert bis zu 2 Alternativen, die mit HERE bewertet werden; gewechselt wird nur bei mindestens 30 s Vorteil.
+- HERE meldet sich, wenn es nichts liefern kann: Schalter an ohne Schlüssel → Hinweis; Schlüssel falsch → „HERE not reachable – check the HERE key“ (ein falscher Schlüssel kommt wegen fehlender CORS-Kopfzeile nur als Netzfehler an: zwei Fehlschläge hintereinander, während TomTom antwortet).
+- Meldungen auf der Karte („Destination set“, „Route saved“ …) verschwinden nach 5 s (lange nach 8 s); nur andauernde Zustände (kein GPS, keine Verbindung, Warten, laufende Berechnung) bleiben stehen.
+- Störungen kommen jetzt auch von TomTom (Incident Details v5, Rechteck um die nächsten 15 km, alle 5 min) – unabhängig vom HERE-Schalter. Grund: HERE kannte im Test vor Ort 0 Störungen, TomTom 14 (Sperrungen, Baustellen). Alle Baustellen an der Route (≤ 40 m) werden gezeigt, nicht nur große; HERE und TomTom doppelt (gleiche Art, ≤ 60 m) nur einmal. TomTom-Sperrungen gehen in dieselbe Umleitung wie HERE-Sperrungen.
+
+## Runde 67 (12.12.2026)
+- Symbole auf der Karte 30 % kleiner (Start/Stopp/Ziel, Anker, Favorit, Parken, Vermeiden, Störungen, grüne Suchnadeln). Greiffläche bleibt etwa gleich (äußerer Kasten bzw. unsichtbarer Rand). Eigene Positionsmarke und Zielnadel unverändert.

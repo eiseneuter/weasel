@@ -53,6 +53,22 @@
       </ol>
       <a href="https://my.tomtom.com/">my.tomtom.com</a>
     </div>
+    <label class="schalter"><input type="checkbox" id="here"> HERE traffic data (in addition to TomTom)</label>
+    <label for="herekey">HERE key</label>
+    <div class="keybox">
+      <input id="herekey" type="password" placeholder="Paste your HERE key here" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <button id="hereinfo" type="button" title="How do I get a HERE key?">i</button>
+    </div>
+    <div id="herehilfe" hidden>
+      <p>Optional: HERE corrects and extends the traffic jams from TomTom, shows closures, accidents and roadworks on the route and drives around closed roads. Free for this use – it stays well inside the monthly free quota. HERE does ask you to link a credit card or PayPal when you sign up.</p>
+      <ol>
+        <li>Sign up at the HERE platform.</li>
+        <li>Access Manager → “Create new app” (subscription: “No linked subscription”).</li>
+        <li>Open the app → “Credentials” → “API Keys” → “Create API key”.</li>
+        <li>Copy it, paste it into the field above and switch on “HERE traffic data”.</li>
+      </ol>
+      <a href="https://platform.here.com/">platform.here.com</a>
+    </div>
     <label>Language
       <select id="sprache"><option value="en">English</option><option value="de">Deutsch</option><option value="ro">Română</option></select>
     </label>
@@ -60,6 +76,7 @@
     <label class="schalter"><input type="checkbox" id="verkehrkarte"> Traffic on map</label>
     <label class="schalter"><input type="checkbox" id="nurfahrorte"> Only driving-related places on map</label>
     <label class="schalter"><input type="checkbox" id="namen"> Marker labels</label>
+    <label class="schalter"><input type="checkbox" id="mitschnitt"> Record GPS log</label>
     <label>Position marker
       <select id="marker"><option value="dreieck">Weasel triangle</option><option value="auto">Weasel car</option></select>
     </label>
@@ -78,19 +95,16 @@
     <div id="kartensuche" hidden>
       <div class="suchfeldbox">
         <input id="ksuchfeld" type="search" placeholder="Where to weasel?" autocomplete="off" spellcheck="false">
-        <button id="ksuchleeren" class="leeren" title="Clear" hidden>✕</button>
+        <button id="ksuchlos" class="suchlos" title="Show all matches nearby on the map" hidden><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="14" cy="14" r="8" fill="none" stroke="currentColor" stroke-width="3.4"/><path d="M20.2 20.2 L27 27" stroke="currentColor" stroke-width="3.8" stroke-linecap="round"/></svg></button>
         <button id="kparkknopf" class="parkknopf" title="Show the parking spot" hidden>P</button>
+        <button id="ksuchleeren" class="leeren" title="Clear" hidden>✕</button>
         <button id="hell" class="kartenknopf" title="Dark map"></button>
         <button id="zueinst" class="kartenknopf" title="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.6 7.6 0 0 0-1.7-1L14.900 3.200h-4l-.4 2.700a7.600 7.600 0 0 0-1.700 1l-2.500-1-2 3.500L6.400 11a7.600 7.600 0 0 0 0 2l-2.100 1.600 2 3.500 2.500-1a7.600 7.600 0 0 0 1.700 1l.4 2.700h4l.4-2.700a7.600 7.600 0 0 0 1.700-1l2.500 1 2-3.500Z M12.900 15.500a3.500 3.500 0 1 1 0-7 3.500 3.500 0 0 1 0 7Z" fill-rule="evenodd"/></svg></button>
       </div>
       <div id="ktreffer" class="trefferliste"></div>
-      <div id="routenname" class="suchfeldbox" hidden>
-        <input id="namefeld" placeholder="Choose route name" autocomplete="off" spellcheck="false">
-        <button id="nameok" title="Save the route under this name">✓</button>
-        <button id="nameweg" title="Do not save this route">✕</button>
-      </div>
       <div id="khinweis"></div>
     </div>
+    <button id="speichern" title="Save changes" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3.5 H16.5 L20.5 7.5 V20.5 H3.5 V3.5 Z M7.5 3.5 V9 H15 V3.5 M7 20.5 V14 H17 V20.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg></button>
     <div id="statistik" hidden>
       <div class="kopf"><b id="statzeit">0 min</b><span id="statdiff"></span></div>
       <div id="statzeilen"></div>
@@ -106,7 +120,7 @@
   </div>
   <div id="oben" title="Tap: all stops in detail">
     <div id="jetzt"><small>Now</small><span id="jetztzeit"></span></div>
-    <div id="ankunft">--:--</div>
+    <div id="ankunft"><span id="restzeit"></span><span id="ankunftzeit">--:--</span></div>
     <div id="rest">Calculating …</div>
     <div id="etatab"></div>
     <div id="etamehr" hidden>›</div>
