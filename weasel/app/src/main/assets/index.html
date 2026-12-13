@@ -32,10 +32,6 @@
     <div id="favliste"></div>
   </div>
 
-  <details id="messungen" hidden>
-    <summary>Measured drive times <span id="messzahl"></span></summary>
-    <div id="messzeilen"></div>
-  </details>
 
   <details id="einstellungen">
     <summary>Settings</summary>
@@ -74,8 +70,6 @@
     </label>
     <label class="schalter"><input type="checkbox" id="ton"> Voice guidance</label>
     <label class="schalter"><input type="checkbox" id="verkehrkarte"> Traffic on map</label>
-    <label class="schalter"><input type="checkbox" id="namen"> Marker labels</label>
-    <label class="schalter"><input type="checkbox" id="mitschnitt"> Record GPS log</label>
     <label>Position marker
       <select id="marker"><option value="dreieck">Weasel triangle</option><option value="auto">Weasel car</option></select>
     </label>
@@ -88,7 +82,6 @@
   <div id="kopf">
     <div id="anweisung" hidden>
       <div id="anwinhalt"></div>
-      <button id="messknopf" title="Measure the real driving time" hidden></button>
       <div id="hierstrasse" translate="no" hidden></div>
     </div>
     <div id="kartensuche" hidden>
@@ -111,14 +104,6 @@
       </div>
     </div>
     <button id="speichern" title="Save changes" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3.5 H16.5 L20.5 7.5 V20.5 H3.5 V3.5 Z M7.5 3.5 V9 H15 V3.5 M7 20.5 V14 H17 V20.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg></button>
-    <div id="statistik" hidden>
-      <div class="kopf"><b id="statzeit">0 min</b><span id="statdiff"></span></div>
-      <div id="statzeilen"></div>
-      <button id="statanwenden" title="Save this difference as a new value – shown times use the average">Apply to route</button>
-      <button id="statzu" title="Collapse">
-        <svg viewBox="0 0 24 10" aria-hidden="true"><path d="M4 8 L12 2 L20 8" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      </button>
-    </div>
   </div>
   <div id="warnung" hidden>Off route</div>
   <div class="knopfreihe" id="unten">

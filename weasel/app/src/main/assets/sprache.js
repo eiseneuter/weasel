@@ -37,11 +37,6 @@ const W = {
   'Edit': ['Bearbeiten', 'Editează'],
   'Rename': ['Umbenennen', 'Redenumește'],
   'Delete': ['Löschen', 'Șterge'],
-  'Record GPS log': ['GPS-Mitschnitt aufzeichnen', 'Înregistrează jurnal GPS'],
-  'Marker labels': ['Marker-Beschriftungen', 'Etichete marcaje'],
-  'Measured drive times': ['Gemessene Fahrzeiten', 'Timpi de parcurs măsurați'],
-  'Delete this measurement?': ['Diese Messung löschen?', 'Ștergi această măsurătoare?'],
-  'Deleted route': ['Gelöschte Route', 'Traseu șters'],
   'Cancel': ['Abbrechen', 'Anulează'],
   'Name': ['Name', 'Nume'],
   'Save': ['Speichern', 'Salvează'],
@@ -187,17 +182,6 @@ const W = {
   'You choose the name next': ['Den Namen wählst du gleich', 'Alegi numele imediat'],
   'The route stays on the map until you start something else': ['Die Route bleibt auf der Karte, bis du etwas Neues beginnst', 'Traseul rămâne pe hartă până începi altceva'],
 
-  // Fahrzeit-Messung
-  'Measure the real driving time': ['Echte Fahrzeit messen', 'Măsoară timpul real de condus'],
-  'Pause the timer and show the statistics': ['Zeitmessung anhalten und Statistik zeigen', 'Oprește cronometrul și arată statistica'],
-  'Resume the timer': ['Zeitmessung fortsetzen', 'Reia cronometrul'],
-  'Show the driving time statistics': ['Fahrzeit-Statistik zeigen', 'Arată statistica timpilor'],
-  'Save this difference as a new value – shown times use the average': ['Diese Abweichung als neuen Wert speichern – angezeigte Zeiten nutzen den Mittelwert', 'Salvează diferența ca valoare nouă – timpii afișați folosesc media'],
-  'Apply to route': ['Für die Route übernehmen', 'Aplică traseului'],
-  'Collapse': ['Einklappen', 'Restrânge'],
-  'Press ▶ to measure this drive': ['▶ drücken, um diese Fahrt zu messen', 'Apasă ▶ pentru a măsura cursa'],
-  'No values yet for this route': ['Noch keine Werte für diese Route', 'Încă nu există valori pentru acest traseu'],
-
   // Ansagen (eigene; die Abbiege-Texte liefert TomTom schon in der Sprache)
   'You have arrived.': ['Du bist angekommen.', 'Ai ajuns la destinație.'],
   'Recalculating.': ['Route wird neu berechnet.', 'Recalculez traseul.'],
@@ -250,14 +234,6 @@ const MUSTER = [
   [/^No way around an avoided stretch – the route passes through$/, 'Kein Weg um die vermiedene Strecke – die Route führt hindurch', 'Nu există ocolire – traseul trece prin porțiunea evitată'],
   [/^No way around (\d+) avoided stretches – the route passes through$/, 'Kein Weg um $1 vermiedene Strecken – die Route führt hindurch', 'Nu există ocolire pentru $1 porțiuni evitate – traseul trece prin ele'],
   [/^This route has (\d+) via points – Google Maps accepts at most (\d+)\.$/, 'Diese Route hat $1 Zwischenpunkte – Google Maps nimmt höchstens $2.', 'Traseul are $1 puncte intermediare – Google Maps acceptă cel mult $2.'],
-  [/^Discard the measured values for (.*)\?$/, 'Gemessene Werte für $1 verwerfen?', 'Renunți la valorile măsurate pentru $1?'],
-  [/^Saved – average for (\S+) is now (.*)$/, 'Gespeichert – Mittel für $1 jetzt $2', 'Salvat – media pentru $1 este acum $2'],
-  [/^(.*) vs\. (.*) shown at start( · started at (\d+) %, scaled to the whole route)?( · paused)?$/, (m, s) => s === 'de'
-    ? `${m[1]} ggü. ${m[2]} beim Start${m[3] ? ` · ab ${m[4]} % gemessen, auf die ganze Strecke hochgerechnet` : ''}${m[5] ? ' · pausiert' : ''}`
-    : `${m[1]} față de ${m[2]} la start${m[3] ? ` · măsurat de la ${m[4]} %, extrapolat la tot traseul` : ''}${m[5] ? ' · pauză' : ''}`],
-  [/^(?:(.*) · )?start (\d\d:\d\d)(?: · measured (\d+) %)?$/, (m, s) => (m[1] ? m[1] + ' · ' : '') +
-    (s === 'de' ? `Start ${m[2]}${m[3] ? ` · ${m[3]} % gemessen` : ''}` : `start ${m[2]}${m[3] ? ` · măsurat ${m[3]} %` : ''}`)],
-  [/^(\d+) drives?$/, (m, s) => s === 'de' ? `${m[1]} ${m[1] === '1' ? 'Fahrt' : 'Fahrten'}` : `${m[1]} ${m[1] === '1' ? 'cursă' : 'curse'}`],
   // Ansage „In 300 metres: …“ – die Anweisung selbst kommt von TomTom schon übersetzt
   [/^In ([\d.,]+) (metres|kilometres): (.*)$/s, (m, s) => {
     const z = m[1].replace('.', ','), meter = m[2] === 'metres';

@@ -47,10 +47,9 @@ function fahrModus() {
 let anwDa = false;                     // Abbiegebalken zeigt eine echte Anweisung (sonst: Griff „Where to weasel?“)
 let planAn = false;                    // Karte im Planungsmodus: Suchkasten („Where to weasel?“) oben auf der Karte
 const uid = () => Math.random().toString(36).slice(2, 10);
-// gemessene Abweichungen: { routeId: { '07:30': [{ s: Sekunden, t: Startzeit, a: gemessener Anteil der Strecke }, …] } }
-// (ältere Einträge sind nur Zahlen = Sekunden)
-let fahrzeiten = lade('fahrzeiten', {});
-const wertS = v => typeof v === 'number' ? v : v.s;
+// Runde 76: Fahrzeit-Messung entfernt – alte Messwerte löschen
+if (lade('fahrzeiten', null)) speichere('fahrzeiten', null);
+if (lade('messung', null)) speichere('messung', null);
 let F = null;              // laufende Fahrt
 let letztePos = null;      // letzte GPS-Position, auch ohne Fahrt (Start für freie Fahrt, Suche)
 let gpsText = 'Waiting for GPS …';
@@ -410,15 +409,12 @@ function zeigeStart() {
   document.body.classList.remove('zeigt-fahrt');
   $('#parkhome').hidden = !parken;
   zeigeKacheln();
-  zeigeMessungen();
   if (!einst.key) $('#einstellungen').open = true;
   $('#key').value = einst.key;
   $('#here').checked = !!einst.here;
   $('#herekey').value = einst.hereKey || '';
   $('#ton').checked = einst.ton;
   $('#verkehrkarte').checked = einst.verkehrkarte;
-  $('#namen').checked = einst.namen !== false;
-  $('#mitschnitt').checked = einst.mitschnitt !== false;
   $('#marker').value = einst.marker;
   $('#sprache').value = einst.sprache || 'en';
   berechneVorab();
@@ -438,11 +434,10 @@ function zeigeFahrt() {
 // Öffnen der App: Sie kommt so wieder, wie man sie verlassen hat (Ansicht, Route, Planung) – wenn Android sie neu
 // anlegt (?wieder=1) oder sie zuletzt vor weniger als 12 h benutzt wurde. Nötig, weil manche Telefone (Xiaomi)
 // Apps im Hintergrund ganz beenden: Das Öffnen sieht dann aus wie ein Neustart. Erst nach längerer Pause beginnt
-// sie leer auf dem Startbildschirm. Eine laufende Zeitmessung nach mehr als 30 min Pause nicht fortsetzen.
+// sie leer auf dem Startbildschirm.
 const PAUSE_MS = Date.now() - lade('pauseZeit', 0);
 const WIEDER = /[?&]wieder=1/.test(location.search) || PAUSE_MS < 12 * 3600000;
-if (!WIEDER) { speichere('aktiveFahrt', null); speichere('messung', null); }
-else if (!/[?&]wieder=1/.test(location.search) && PAUSE_MS > 30 * 60000) speichere('messung', null);
+if (!WIEDER) speichere('aktiveFahrt', null);
 
 // ------------------------------------------------------------ Home: Kacheln
 
@@ -459,9 +454,7 @@ const kmKurz = m => m >= 10000 ? `${Math.round(m / 1000)} km` : `${dez((m / 1000
 
 function kachelInfo(schluessel, ersatz) {
   const v = vorab[schluessel];
-  // Routen: gemessene mittlere Abweichung für die jetzige halbe Stunde einrechnen
-  const kz = schluessel.startsWith('r:') ? korrektur(schluessel.slice(2)) : 0;
-  return v ? `${v.ungefaehr ? '≈ ' : ''}${fahrzeit(Math.max(60, v.zeit + kz))} · ${kmKurz(v.laenge)}` : ersatz;
+  return v ? `${v.ungefaehr ? '≈ ' : ''}${fahrzeit(Math.max(60, v.zeit))} · ${kmKurz(v.laenge)}` : ersatz;
 }
 function setzeKachelInfo(schluessel, text) {
   const el = document.querySelector(`[data-schluessel="${CSS.escape(schluessel)}"] small`);
@@ -780,20 +773,21 @@ function zeigeFavMarke() {
   const el = document.createElement('div');
   el.className = 'favmarke';
   el.textContent = '★';
-  haengeNamenAn(el, favEdit.f.name);
-  el.addEventListener('pointerdown', ev => starteZug(ev, { art: 'fav' }));
+  el.addEventListener('pointerdown', ev => starteZug(ev, { art: 'fav', name: favEdit.f.name }));
   el.addEventListener('click', ev => ev.stopPropagation());
   favEditMarke = new maplibregl.Marker({ element: el }).setLngLat([favEdit.lng, favEdit.lat]).addTo(karte);
 }
-/** Namensschild rechts neben einer Marke (weiß, Rahmen und Schrift in der Farbe der Marke) – nur bei echtem Namen. */
-function haengeNamenAn(el, name) {
+/** Runde 75: Namen von Marken stehen nicht mehr daneben, sondern erscheinen beim Antippen im Statusfeld über dem
+ *  Zentrieren-Knopf (wie bei Meldungen und Themen-Marken). Erster Tipp = Name; zweiter Tipp, solange der Name dort
+ *  steht, = die bisherige Aktion (z. B. „Remove this stop?“). Marken ohne echten Namen fragen gleich. */
+let namenTipp = null;
+function zeigeMarkenName(schluessel, name) {
   name = (name || '').trim();
-  if (!name || /^Map point -?\d/.test(name) || name === 'Dropped pin') return;
-  const t = document.createElement('span');
-  t.className = 'markname';
-  t.translate = false;
-  t.textContent = name.length > 40 ? name.slice(0, 38) + '…' : name;
-  el.appendChild(t);
+  if (!name || /^Map point -?\d/.test(name) || name === 'Dropped pin') return false;
+  if (namenTipp === schluessel && fahrtStatusEn === name) { namenTipp = null; return false; }
+  namenTipp = schluessel;
+  fahrtStatus(name);
+  return true;
 }
 function beendeFavEdit() { favEdit = null; favEditMarke?.remove(); favEditMarke = null; }
 /** Gespeicherte Route auf der Karte bearbeiten (Home → Edit): Route zeigen, Namensfeld offen. */
@@ -1015,17 +1009,9 @@ $('#sprache').onchange = e => {
   einst.sprache = e.target.value;
   speichere('einstellungen', einst);
   setzeSprache(einst.sprache);
-  zeigeKacheln(); zeigeMessungen();     // Entfernungen mit Dezimalkomma bzw. -punkt neu
+  zeigeKacheln();     // Entfernungen mit Dezimalkomma bzw. -punkt neu
 };
 $('#keyinfo').onclick = () => { const h = $('#keyhilfe'); h.hidden = !h.hidden; $('#keyinfo').classList.toggle('aktiv', !h.hidden); };
-// Beschriftungen auf der Karte (Namen an Markern, Avoid-Notizen) ein/aus – per Klasse am <body>
-const zeigeNamenEinst = () => document.body.classList.toggle('ohne-namen', einst.namen === false);
-zeigeNamenEinst();
-$('#namen').onchange = e => { einst.namen = e.target.checked; speichere('einstellungen', einst); zeigeNamenEinst(); };
-// GPS-Mitschnitt: Java schreibt jede rohe Messung in eine Datei auf dem Telefon (zum Auswerten am PC)
-const meldeMitschnitt = () => { if (window.Android && Android.gpsMitschnitt) Android.gpsMitschnitt(einst.mitschnitt !== false); };
-meldeMitschnitt();
-$('#mitschnitt').onchange = e => { einst.mitschnitt = e.target.checked; speichere('einstellungen', einst); meldeMitschnitt(); };
 $('#marker').onchange = e => {
   einst.marker = e.target.value;
   speichere('einstellungen', einst);
@@ -1300,7 +1286,6 @@ function zeigeMeiden() {
     const el = document.createElement('div');
     el.className = 'meidmarke';
     el.innerHTML = '<span class="zeichen">!</span>';
-    if (m.text) { const t = document.createElement('span'); t.className = 'meidtext'; t.translate = false; t.textContent = m.text; el.appendChild(t); }
     el.title = 'Avoided stretch – tap to remove, hold to change the length';
     el.addEventListener('pointerdown', ev => meidenZiehen(ev, m, el));
     el.addEventListener('click', ev => ev.stopPropagation());
@@ -1367,7 +1352,7 @@ function meidenZiehen(ev, m, el) {
     aufraeumen();
     if (e.type !== 'pointerup') return;
     if (!war) {
-      if (Math.hypot(e.clientX - sx, e.clientY - sy) <= 10) loesche(meiden, m, 'meiden', `Stop avoiding "${m.text || m.name || 'this stretch'}"?`, () => { zeigeMeiden(); meidenGeaendert(); });
+      if (Math.hypot(e.clientX - sx, e.clientY - sy) <= 10 && !zeigeMarkenName('meid:' + m.id, m.text || m.name)) loesche(meiden, m, 'meiden', `Stop avoiding "${m.text || m.name || 'this stretch'}"?`, () => { zeigeMeiden(); meidenGeaendert(); });
       return;
     }
     m.geaendert = new Date().toISOString();
@@ -2079,7 +2064,7 @@ const THEMA_NEU_MS = 20000, WETTER_MS = 15 * 60000, WETTER_ABSTAND_M = 10000;
 einst.themen = einst.themen || {};
 // früherer Schalter „Nur fahrrelevante Orte“ aus: entspricht dem Shops-Knopf an
 if (einst.nurFahrorte === false && !('shops' in einst.themen)) einst.themen.shops = true;
-delete einst.nurFahrorte;
+delete einst.nurFahrorte; delete einst.namen; delete einst.mitschnitt;   // Runde 75/76: Beschriftungen und GPS-Mitschnitt entfallen
 delete einst.themen.blitzer;   // Blitzer gab es kurz (Runde 70), ohne verlässliche Quelle wieder entfernt
 const themaDaten = {}, themaMarken = {}, themaStand = {}, themaLaeuft = {};
 const themaRoute = {};              // Tanken/Laden entlang der Route: { linie, liste }
@@ -2950,7 +2935,8 @@ function starteZug(ev, was) {
     aufraeumen();
     if (e.type !== 'pointerup' || F !== fahrt) return;
     fahrMenueZuletzt = Date.now();
-    if (!war) {                       // Tipp ohne Ziehen
+    if (!war) {                       // Tipp ohne Ziehen: erst der Name, beim zweiten Tipp die Frage
+      if (zeigeMarkenName(`${was.art}:${was.i ?? ''}:${was.ende || ''}`, was.name)) return;
       if (was.art === 'punkt' && was.loeschbar && confirm(was.stop ? 'Remove this stop?' : 'Remove this anchor?')) loeschePunkt(was.i);
       else if (was.art === 'punkt' && was.ende && confirm(was.ende === 'start' ? 'Remove the start?' : 'Remove the destination?')) loescheEnde(was.ende);
       else if (was.art === 'leerstart' && confirm('Remove the start?')) { delete F.route.start; zeigePlan(); }
@@ -3150,8 +3136,7 @@ function zeigePunktMarken() {
     const el = document.createElement('div');
     el.className = klasse;
     el.innerHTML = text ? `<b>${text}</b>` : '<i></i>';
-    haengeNamenAn(el, name);
-    if (zug) el.addEventListener('pointerdown', ev => starteZug(ev, zug));
+    if (zug) { zug.name = name; el.addEventListener('pointerdown', ev => starteZug(ev, zug)); }
     el.addEventListener('click', ev => ev.stopPropagation());
     const m = new maplibregl.Marker({ element: el }).setLngLat([p.lng, p.lat]).addTo(karte);
     m.punktNr = i;
@@ -3308,16 +3293,13 @@ async function fragSpeichern(fahrt) {
     r.name = alt.name;
     delete vorab['r:' + r.id];
   } else {
-    const altId = r.id;
     r.id = uid();
     r.name = neuName;
     routen.push({ id: r.id, name: neuName, ...daten });
-    // laufende Zeitmessung gehört ab jetzt zur neuen Route, nicht mehr zur alten
-    if (F === fahrt && M && M.id === altId) { M.id = r.id; setzeMessung(M); }
   }
   speichere('routen', routen);
   fahrt.geaendert = false;
-  if (F === fahrt) { merkeAktiveFahrt(r, false); zeigeMessknopf(); zeigeStatistik(); zeigeSpeichern(); }
+  if (F === fahrt) { merkeAktiveFahrt(r, false); zeigeSpeichern(); }
   vorabStand = 0;
   melde(wahl === 'save' ? `Route "${r.name}" saved` : `New route "${r.name}" saved`);
   return wahl;
@@ -3444,7 +3426,6 @@ async function speichereRouteMitFrage() {
     fahrtStatus('Changes discarded');
     return;
   }
-  zeigeMessknopf();
   zeigeSpeichern();
 }
 /** Verschobener Favorit: Speicherdialog mit Namensfeld. „Don't save“ setzt den Stern an die alte Stelle zurück. */
@@ -3495,7 +3476,6 @@ function speichereNeueRoute(name) {
   merkeAktiveFahrt(r, false);
   vorabStand = 0;
   zeigePlan();
-  zeigeMessknopf();
   fahrtStatus(`Route "${name}" saved`);
 }
 
@@ -3510,7 +3490,6 @@ function beginne(route) {
   anwDa = false;
   $('#anweisung').hidden = true;
   zeigeStrasse('');
-  $('#statistik').hidden = true;
   $('#warnung').hidden = true;
   $('#ankunftzeit').textContent = '--:--'; $('#restzeit').textContent = '';
   leereEtatab(); $('#rest').textContent = route.leer ? 'No route yet' : 'Calculating …';
@@ -3519,9 +3498,7 @@ function beginne(route) {
   F = { route, folgen: true, idx: 0, fortschritt: 0, abseitsZaehler: 0, abseits: false,
         angesagt: new Set(), pos: posUngefaehr ? null : letztePos, ziel: false, timer: [], rueckwegZeit: 0,
         startZeit: Date.now() };
-  if (M && M.id !== route.id) setzeMessung(null);     // Messung gehört zu einer anderen Route
   hereAngesagt = new Set();
-  zeigeMessknopf();
   zeigePlan();
   richtungGlatt = null;
   if (route.leer) {
@@ -3641,9 +3618,8 @@ function abschnittEnden(j) {
 
 function zeigeEta(e, frisch = true) {
   if (frisch) { F.etaStand = new Date(); F.eta = e; F.etaOff = F.fortschritt || 0; }
-  // gemessene mittlere Abweichung dieser Route (für die halbe Stunde des Fahrtbeginns), anteilig für den Rest
   const mh = zeitMitHere(e);                 // TomTom, wo HERE live misst mit HERE gemischt
-  const zeit = Math.max(0, mh.zeit + restKorrektur());
+  const zeit = Math.max(0, mh.zeit);
   const basis = e.zeit === 0 ? Date.now() : F.etaStand.getTime();
   const plus = s => s >= 60 ? `<span class="stau">+${dauer(s)}</span>` : '';
   // kompakt: nur das Ziel, wie früher
@@ -3932,8 +3908,6 @@ window.weaselPosition = (lat, lng, gen, richtung, tempo, quelle = 'gps', alter =
     zeigeAnweisung(null, 'You have arrived', { art: 'ARRIVE' });
     speichere('aktiveFahrt', null);
     if (F.eta) zeigeEta({ ...F.eta, zeit: 0, verz: 0, laenge: 0 }, false);
-    // Messung läuft: am Ziel anhalten und die Statistik zeigen
-    if (M && M.id === F.route.id && !M.pauseSeit) { M.pauseSeit = Date.now(); setzeMessung(M); zeigeMessknopf(); zeigeStatistik(true); }
     if (F.geaendert) { const fahrt = F; setTimeout(() => fragSpeichern(fahrt), 2500); }
   }
 
@@ -4181,9 +4155,7 @@ function beendeFahrt() {
   if (F) F.timer.forEach(t => { clearInterval(t); clearTimeout(t); });
   F = null;
   speichere('aktiveFahrt', null);
-  setzeMessung(null);
   hereStoerungen = []; hereSperren = []; zeigeStoerungen();
-  $('#statistik').hidden = true;
   $('#kartensuche').hidden = true;
   planAn = false;
   loescheTrefferMarken();
@@ -4209,46 +4181,8 @@ function zurFahrt() {
   }
 }
 
-// ------------------------------------------------------------ Echte Fahrzeit messen (▶ / ❚❚ im Abbiegebalken)
-// ▶ startet die Messung, ❚❚ hält sie an und zeigt die Statistik, ▶ lässt sie weiterlaufen.
-// „Apply“ speichert die Abweichung zur Vorhersage als neuen Wert – getrennt nach der halben Stunde,
-// in der die Messung begann. Angezeigte Fahrzeiten dieser Route rechnen den MITTELWERT der Werte ein.
-
-let M = lade('messung', null);   // { id, start, pause, pauseSeit, prognose (TomTom, s), gezeigt (s), slot }
-if (M && !lade('aktiveFahrt', null)) M = null;
-function setzeMessung(m) { M = m; speichere('messung', m); }
-
-const slotVon = t => { const d = new Date(t); return `${String(d.getHours()).padStart(2, '0')}:${d.getMinutes() < 30 ? '00' : '30'}`; };
-const mittel = a => a.reduce((x, y) => x + y, 0) / a.length;
-/** Mittlere gemessene Abweichung (Sekunden) einer Route für die halbe Stunde von „zeit“; 0 ohne Messwerte. */
-function korrektur(routeId, zeit = Date.now()) {
-  const w = (fahrzeiten[routeId] || {})[slotVon(zeit)];
-  return w && w.length ? mittel(w.map(wertS)) : 0;
-}
-/** Korrektur für den Rest der laufenden Fahrt: anteilig nach der noch offenen Strecke. */
-function restKorrektur() {
-  if (!F || F.route.frei || !F.route.id || F.ziel) return 0;
-  const anteil = F.gesamt ? Math.max(0, 1 - F.fortschritt / F.gesamt) : 1;
-  return korrektur(F.route.id, F.startZeit) * anteil;
-}
-/** Restzeit laut TomTom in Sekunden, seit der letzten Abfrage heruntergezählt. */
-const restRoh = () => !F || !F.eta ? null : F.ziel ? 0 : Math.max(0, F.eta.zeit - (Date.now() - F.etaStand.getTime()) / 1000);
-const messMs = () => M ? (M.pauseSeit || Date.now()) - M.start - M.pause : 0;
-const minuten = s => { const m = Math.round(s / 60); return `${m > 0 ? '+' : m < 0 ? '−' : '±'}${Math.abs(m)} min`; };
-
-const MESS_SVG = { start: '<svg viewBox="0 0 24 24"><path d="M7 4.5 L20 12 L7 19.5 Z" fill="currentColor"/></svg>',
-  pause: '<svg viewBox="0 0 24 24"><rect x="5.5" y="4.5" width="4.5" height="15" rx="1" fill="currentColor"/><rect x="14" y="4.5" width="4.5" height="15" rx="1" fill="currentColor"/></svg>' };
-function zeigeMessknopf() {
-  const k = $('#messknopf');
-  k.hidden = !F || !!F.route.frei || !F.route.id;      // nur für gespeicherte Routen
-  const laeuft = M && !M.pauseSeit;
-  k.innerHTML = laeuft ? MESS_SVG.pause : MESS_SVG.start;
-  k.classList.toggle('laeuft', !!laeuft);
-  k.title = laeuft ? 'Pause the timer and show the statistics' : M ? 'Resume the timer' : 'Measure the real driving time';
-  zeigeBalken();
-}
-const messungAktiv = () => { try { return !!(M && F && M.id === F.route.id); } catch { return false; } };   // M ggf. noch nicht angelegt
-/** Abbiegebalken = Griff für Suchbox und Statistik, darum immer da: ohne Anweisung (leere Karte, noch kein GPS) steht
+// ------------------------------------------------------------ Abbiegebalken als Griff für die Suchbox
+/** Abbiegebalken = Griff für die Suchbox, darum immer da: ohne Anweisung (leere Karte, noch kein GPS) steht
  *  dort „Where to weasel?“ – außer die Suchbox ist ohnehin offen. */
 function zeigeBalken() {
   if (anwDa) return;
@@ -4258,157 +4192,20 @@ function zeigeBalken() {
   el.classList.add('griff');
   $('#anwinhalt').innerHTML = `${LUPE_SVG}<span>Where to weasel?</span>`;
 }
-/** Suchbox herausfahren – läuft eine Messung, dazu die Statistik. */
+/** Suchbox herausfahren. */
 function klappeAuf() {
   if (!F) return;
   if (!planAn) schaltePlan();
-  if (messungAktiv()) zeigeStatistik(true);
   zeigeBalken();
 }
 /** Tipp auf den Abbiegebalken, wenn etwas offen ist (oder dort nach oben wischen): alles einfahren, was gerade heraushängt.
  *  An den Kästen selbst fährt nur der jeweilige Kasten ein. */
 function klappeZu() {
-  schliesseStatistik();
   const s = $('#kartensuche');
   if (!planAn || s.hidden) { zeigeBalken(); return; }
   s.classList.add('zu');
   setTimeout(() => { s.classList.remove('zu'); if (planAn && F) schaltePlan(); zeigeBalken(); }, 170);
 }
-function schliesseStatistik() {
-  const box = $('#statistik');
-  if (box.hidden) return;
-  box.classList.add('zu');
-  setTimeout(() => { box.hidden = true; box.classList.remove('zu'); zeigeBalken(); }, 170);
-}
-$('#messknopf').onclick = () => {
-  if (!F || F.route.frei) return;
-  const jetzt = Date.now();
-  if (!M || M.id !== F.route.id) {
-    const roh = restRoh();
-    if (roh == null) { fahrtStatus('Wait until the route is calculated'); return; }
-    // später auf der Strecke begonnen: Anteil der noch offenen Strecke merken – die Abweichung wird beim
-    // Speichern auf die ganze Strecke hochgerechnet (Zeitslot = geschätzte Abfahrt am Startpunkt)
-    const anteil = F.gesamt && F.fortschritt > 300 ? Math.max(0.05, 1 - F.fortschritt / F.gesamt) : 1;
-    const abfahrt = anteil < 1 && F.eta ? jetzt - (F.zeit || 0) * (1 - anteil) * 1000 : jetzt;
-    setzeMessung({ id: F.route.id, start: jetzt, pause: 0, pauseSeit: null, prognose: Math.round(roh),
-      gezeigt: Math.round(roh + restKorrektur()), slot: slotVon(abfahrt), anteil });
-  } else if (M.pauseSeit) {            // weiterlaufen lassen
-    M.pause += jetzt - M.pauseSeit;
-    M.pauseSeit = null;
-    setzeMessung(M);
-  } else {                             // anhalten und Statistik zeigen
-    M.pauseSeit = jetzt;
-    setzeMessung(M);
-    zeigeStatistik(true);
-  }
-  zeigeMessknopf();
-  zeigeStatistik();
-};
-
-/** Statistik-Kasten unter dem Abbiegebalken. oeffnen = einblenden; sonst nur auffrischen, wenn er sichtbar ist. */
-function zeigeStatistik(oeffnen = false, hinweis = '') {
-  const box = $('#statistik');
-  if (!F || F.route.frei) { box.hidden = true; return; }
-  if (oeffnen) { box.classList.remove('zu'); box.hidden = false; zeigeBalken(); }
-  if (box.hidden) return;
-  // Kopf: laufende Minuten und Abweichung zur beim Start gezeigten Fahrzeit (bisher + was noch vor uns liegt)
-  if (M) {
-    const rest = restRoh() || 0;
-    $('#statzeit').textContent = `${Math.floor(messMs() / 60000)} min`;
-    $('#statdiff').textContent = `${minuten(messMs() / 1000 + rest - M.gezeigt)} vs. ${fahrzeit(M.gezeigt)} shown at start` +
-      (M.anteil < 1 ? ` · started at ${Math.round((1 - M.anteil) * 100)} %, scaled to the whole route` : '') +
-      (M.pauseSeit ? ' · paused' : '');
-  } else {
-    $('#statzeit').textContent = '– min';
-    $('#statdiff').textContent = hinweis || 'Press ▶ to measure this drive';
-  }
-  $('#statanwenden').disabled = !M || messungFremd();
-  if (M && messungFremd()) $('#statdiff').insertAdjacentHTML('beforeend', '<span> · route changed – save it as a new route to keep this time</span>');
-  // je halbe Stunde des Starts eine Zeile mit dem Mittelwert
-  const werte = fahrzeiten[F.route.id] || {};
-  const slots = Object.keys(werte).filter(k => werte[k].length).sort();
-  const aktuell = M ? M.slot : slotVon(F.startZeit);
-  const zeilen = slots.map(k => `<div class="zeile${k === aktuell ? ' aktuell' : ''}" data-slot="${k}"><span>${k}</span>` +
-    `<span>${werte[k].length} drive${werte[k].length === 1 ? '' : 's'}</span><b>${minuten(mittel(werte[k].map(wertS)))}</b></div>`).join('');
-  const html = zeilen || '<div class="leerzeile">No values yet for this route</div>';
-  const z = $('#statzeilen');
-  if (z.dataset.html !== html) { z.dataset.html = html; z.innerHTML = html; }
-}
-setInterval(() => { if (F && !$('#statistik').hidden) zeigeStatistik(); }, 5000);
-
-/** Strecke unterwegs geändert, aber noch nicht als eigene Route gespeichert: die Zeit gehört nicht zur alten Route. */
-const messungFremd = () => !!(M && F && F.geaendert && M.id === F.route.id);
-$('#statanwenden').onclick = () => {
-  if (!M || !F || messungFremd()) return;
-  // neuer Wert = echte Zeit (bisher + Rest) minus Vorhersage von TomTom; angezeigt wird später der Mittelwert
-  // später begonnen: die Abweichung auf dem gemessenen Teil anteilig auf die ganze Strecke hochrechnen
-  // (höchstens ×4 – auf ganz kurzen Stücken wäre das nur Rauschen)
-  const anteil = M.anteil || 1;
-  const teil = messMs() / 1000 + (restRoh() || 0) - M.prognose;
-  const wert = Math.round(teil / Math.max(0.25, anteil));
-  const w = ((fahrzeiten[M.id] = fahrzeiten[M.id] || {})[M.slot] = (fahrzeiten[M.id][M.slot] || []));
-  w.push({ s: wert, t: M.start, a: Math.round(anteil * 100) / 100 });
-  if (w.length > 30) w.shift();
-  speichere('fahrzeiten', fahrzeiten);
-  const slot = M.slot;
-  setzeMessung(null);
-  zeigeMessknopf();
-  zeigeStatistik(false, `Saved – average for ${slot} is now ${minuten(mittel(w.map(wertS)))}`);
-  if (F.eta) zeigeEta(F.ziel ? { ...F.eta, zeit: 0, verz: 0, laenge: 0 } : F.eta, false);
-  vorabStand = 0;
-};
-// Tipp auf eine Zeile: die Werte dieser halben Stunde verwerfen
-$('#statzeilen').onclick = ev => {
-  const z = ev.target.closest('.zeile');
-  if (!z || !F || !confirm(`Discard the measured values for ${z.dataset.slot}?`)) return;
-  delete (fahrzeiten[F.route.id] || {})[z.dataset.slot];
-  speichere('fahrzeiten', fahrzeiten);
-  zeigeStatistik();
-  if (F.eta && !F.ziel) zeigeEta(F.eta, false);
-};
-// ------------------------------------------------------------ Home: alle Messungen ansehen und einzeln löschen
-const MUELL_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13M10 11v6M14 11v6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-function zeigeMessungen() {
-  const liste = [];
-  for (const [id, slots] of Object.entries(fahrzeiten)) {
-    for (const [slot, werte] of Object.entries(slots || {})) {
-      werte.forEach((v, i) => liste.push({ id, slot, i, s: wertS(v), t: v.t || 0, a: v.a || 1 }));
-    }
-  }
-  const box = $('#messungen');
-  box.hidden = !liste.length;
-  $('#messzahl').textContent = liste.length ? `(${liste.length})` : '';
-  // neueste zuerst, ältere Einträge ohne Datum ans Ende
-  liste.sort((x, y) => y.t - x.t || x.slot.localeCompare(y.slot));
-  const name = id => { const r = routen.find(x => String(x.id) === id); return r ? r.name : null; };
-  const datum = t => t ? new Date(t).toLocaleDateString(SPRACHE === 'en' ? 'en-GB' : SPRACHE, { day: 'numeric', month: 'short' }) : '';
-  const z = $('#messzeilen');
-  z.innerHTML = liste.map(m => `<div class="messzeile" data-id="${m.id}" data-slot="${m.slot}" data-i="${m.i}">` +
-    `<div class="messtext"><b translate="no"></b><small>${datum(m.t) ? datum(m.t) + ' · ' : ''}start ${m.slot}` +
-    `${m.a < 0.98 ? ` · measured ${Math.round(m.a * 100)} %` : ''}</small></div>` +
-    `<span class="messwert">${minuten(m.s)}</span><button class="messweg" title="Delete">${MUELL_SVG}</button></div>`).join('');
-  z.querySelectorAll('.messzeile').forEach((el, k) => {
-    el.querySelector('b').textContent = name(liste[k].id) || 'Deleted route';
-  });
-}
-$('#messzeilen').onclick = ev => {
-  const b = ev.target.closest('.messweg');
-  if (!b) return;
-  const el = b.closest('.messzeile');
-  if (!confirm('Delete this measurement?')) return;
-  const w = (fahrzeiten[el.dataset.id] || {})[el.dataset.slot];
-  if (!w) return;
-  w.splice(Number(el.dataset.i), 1);
-  if (!w.length) delete fahrzeiten[el.dataset.id][el.dataset.slot];
-  if (!Object.keys(fahrzeiten[el.dataset.id]).length) delete fahrzeiten[el.dataset.id];
-  speichere('fahrzeiten', fahrzeiten);
-  vorabStand = 0;
-  zeigeMessungen();
-  zeigeKacheln();
-};
-
-// einklappen: ⌃ unten rechts oder mit dem Finger nach oben wischen
-$('#statzu').onclick = schliesseStatistik;
 // Abbiegebalken antippen: ist etwas offen, fährt alles ein, sonst fährt es heraus. Wischen: runter = auf, hoch = zu.
 {
   const a = $('#anweisung');
@@ -4419,33 +4216,12 @@ $('#statzu').onclick = schliesseStatistik;
     const dy = e.clientY - s.y, tipp = !s.knopf && Math.hypot(e.clientX - s.x, dy) < 12;
     s = null;
     if (e.type !== 'pointerup') return;
-    const offen = !$('#kartensuche').hidden || !$('#statistik').hidden;
+    const offen = !$('#kartensuche').hidden;
     if (dy > 28 || (tipp && !offen)) klappeAuf(); else if (dy < -28 || tipp) klappeZu();
   };
   a.addEventListener('pointerup', ende);
   a.addEventListener('pointercancel', ende);
 }
-{
-  const box = $('#statistik');
-  let s = null;
-  box.addEventListener('pointerdown', e => { s = { id: e.pointerId, y: e.clientY }; });
-  box.addEventListener('pointermove', e => {
-    if (!s || e.pointerId !== s.id) return;
-    const dy = Math.min(0, e.clientY - s.y);
-    box.style.translate = `0 ${dy}px`;
-    box.style.opacity = Math.max(.3, 1 + dy / 120);
-  });
-  const ende = e => {
-    if (!s || e.pointerId !== s.id) return;
-    const dy = e.clientY - s.y;
-    s = null;
-    box.style.translate = ''; box.style.opacity = '';
-    if (dy < -35 && e.type === 'pointerup') { box.hidden = true; zeigeBalken(); }
-  };
-  box.addEventListener('pointerup', ende);
-  box.addEventListener('pointercancel', ende);
-}
-
 /** Zum Home-Screen; eine an der Strecke geänderte gespeicherte Route fragt dabei nach dem Speichern. */
 async function nachHause() {
   const fahrt = F;

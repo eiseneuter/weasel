@@ -443,3 +443,12 @@ Ziel: den Edit-Screen (Planer) schrittweise ersetzen; die PC-App bleibt außen v
 - TomTom-eigene Kartensymbole (fuel_station / charg*/electric* / Gruppe parking) aus, solange der jeweilige Knopf an ist.
 - Wetter: `products=observation,alerts` (eine Abfrage). Warnungen gelten für einen Ort + Tagesviertel („night“ = Nacht nach dem Tag); gezeigt, wenn jetzt oder in 12 h. Schild mit oranger Kante und „!“, Antippen nennt den Text. Warnungen entlang der Route (`POST /v3/alerts`, GeoJSON-Flächen) wären zum Meiden geeignet, sind aber im Gratisplan gesperrt (403) – darum kein automatisches Meiden.
 - Nachtrag: `sichereLinie` liest beim Nachrechnen einzelner Abschnitte die aktuellen `route.punkte` (kam währenddessen ein Anker dazu, war P veraltet → TomTom-Anfrage mit einem Punkt, HTTP 400). Version 0.3.
+
+## Runde 75 – Markernamen nur noch beim Antippen
+- Schalter „Marker labels“ entfällt (`einst.namen` gelöscht), die Schilder neben Start/Stopps/Ziel, Favorit und Avoid-Notiz auch.
+- Antippen zeigt den Namen (bzw. die Avoid-Notiz) im Statusfeld über dem Zentrieren-Knopf, wie bei Meldungen und Themen-Marken. Zweiter Tipp, solange der Name dort steht = die bisherige Frage („Remove this stop?“, „Stop avoiding …?“). Marken ohne echten Namen fragen gleich.
+
+## Runde 76 – Fahrzeit-Messung und GPS-Mitschnitt entfernt
+- Weg: ▶/❚❚-Knopf im Abbiegebalken, Statistik-Kasten, „Gemessene Fahrzeiten“ auf Home und das Einrechnen der gemessenen Abweichung in die Zeiten gespeicherter Routen (Kacheln und Ankunft zeigen jetzt die reine TomTom/HERE-Zeit). Gespeicherte Werte (`fahrzeiten`, `messung`) werden beim Start gelöscht.
+- Weg: Schalter „Record GPS log“ und das Schreiben der CSV-Dateien in Java (`einst.mitschnitt` gelöscht). Vorhandene Dateien im App-Ordner bleiben liegen.
+- Der Abbiegebalken bleibt Griff für die Suchbox.
