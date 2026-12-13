@@ -74,7 +74,6 @@
     </label>
     <label class="schalter"><input type="checkbox" id="ton"> Voice guidance</label>
     <label class="schalter"><input type="checkbox" id="verkehrkarte"> Traffic on map</label>
-    <label class="schalter"><input type="checkbox" id="nurfahrorte"> Only driving-related places on map</label>
     <label class="schalter"><input type="checkbox" id="namen"> Marker labels</label>
     <label class="schalter"><input type="checkbox" id="mitschnitt"> Record GPS log</label>
     <label>Position marker
@@ -98,11 +97,18 @@
         <button id="ksuchlos" class="suchlos" title="Show all matches nearby on the map" hidden><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="14" cy="14" r="8" fill="none" stroke="currentColor" stroke-width="3.4"/><path d="M20.2 20.2 L27 27" stroke="currentColor" stroke-width="3.8" stroke-linecap="round"/></svg></button>
         <button id="kparkknopf" class="parkknopf" title="Show the parking spot" hidden>P</button>
         <button id="ksuchleeren" class="leeren" title="Clear" hidden>✕</button>
-        <button id="hell" class="kartenknopf" title="Dark map"></button>
-        <button id="zueinst" class="kartenknopf" title="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.6 7.6 0 0 0-1.7-1L14.900 3.200h-4l-.4 2.700a7.600 7.600 0 0 0-1.700 1l-2.500-1-2 3.500L6.400 11a7.600 7.600 0 0 0 0 2l-2.100 1.600 2 3.500 2.500-1a7.600 7.600 0 0 0 1.700 1l.4 2.700h4l.4-2.700a7.600 7.600 0 0 0 1.700-1l2.500 1 2-3.500Z M12.900 15.500a3.500 3.500 0 1 1 0-7 3.500 3.500 0 0 1 0 7Z" fill-rule="evenodd"/></svg></button>
       </div>
       <div id="ktreffer" class="trefferliste"></div>
       <div id="khinweis"></div>
+      <div id="themen">
+        <button data-thema="tanken" title="Fuel"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5.5 20.5 V5 a1.5 1.5 0 0 1 1.5-1.5 h5.5 a1.5 1.5 0 0 1 1.5 1.5 V20.5 Z M7.5 6 V10 H12 V6 Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M4 20.5 H15.5 M14 9 H16 a1.3 1.3 0 0 1 1.3 1.3 V16.5 a1.4 1.4 0 0 0 2.8 0 V8.5 L17.8 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <button data-thema="laden" title="EV charging"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13.5 2.5 L5.5 13.5 H11 L10 21.5 L18.5 10 H13 Z" fill="currentColor"/></svg></button>
+        <button data-thema="parken" title="Parking"><b>P</b></button>
+        <button data-thema="shops" title="Shops"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 8 H19 L18 20.5 H6 Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M9 10.5 V7 a3 3 0 0 1 6 0 V10.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+        <button data-thema="wetter" title="Road weather"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18.5 H17.5 a4 4 0 0 0 .4-8 a6 6 0 0 0-11.6 1.5 A3.3 3.3 0 0 0 7 18.5 Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg></button>
+        <button id="hell" class="kartenknopf" title="Dark map"></button>
+        <button id="zueinst" class="kartenknopf" title="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.6 7.6 0 0 0-1.7-1L14.900 3.200h-4l-.4 2.700a7.600 7.600 0 0 0-1.700 1l-2.500-1-2 3.500L6.400 11a7.600 7.600 0 0 0 0 2l-2.100 1.600 2 3.500 2.500-1a7.600 7.600 0 0 0 1.700 1l.4 2.700h4l.4-2.700a7.600 7.600 0 0 0 1.700-1l2.500 1 2-3.500Z M12.900 15.500a3.500 3.500 0 1 1 0-7 3.500 3.500 0 0 1 0 7Z" fill-rule="evenodd"/></svg></button>
+      </div>
     </div>
     <button id="speichern" title="Save changes" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3.5 H16.5 L20.5 7.5 V20.5 H3.5 V3.5 Z M7.5 3.5 V9 H15 V3.5 M7 20.5 V14 H17 V20.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg></button>
     <div id="statistik" hidden>

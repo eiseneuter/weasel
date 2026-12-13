@@ -280,6 +280,9 @@ public class MainActivity extends Activity implements LocationListener {
         wache.removeCallbacks(gpsWache);
         lm.removeUpdates(this);
         js("window.weaselPause && weaselPause()");
+        // Zeitpunkt sofort hier sichern (nicht erst über JS): beim Öffnen kommt die App so wieder, wie sie war,
+        // wenn sie vor weniger als 12 h benutzt wurde – auch wenn das System sie inzwischen ganz beendet hat
+        speicher.edit().putString("pauseZeit", String.valueOf(System.currentTimeMillis())).apply();
     }
 
     @Override

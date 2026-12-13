@@ -521,11 +521,10 @@ body.ohne-namen .markname, body.ohne-namen .meidtext { display: none !important;
 #fahrt.etabreit #oben { display: block; }
 #fahrt.etabreit #jetzt { display: none; }
 #kippbahn { right: 10px; }
-/* Hell/dunkel und Einstellungen in der Suchbox; beim Tippen gehört der Platz dem Text */
-.suchfeldbox .kartenknopf { width: 38px; height: 38px; background: #24525b; color: #eef3f4; }
+/* Hell/dunkel und Einstellungen: rund, rechts in der Themenzeile unter der Suchbox */
+#themen .kartenknopf { flex: none; width: 38px; height: 38px; padding: 0; border-radius: 50%; border: 0; background: #24525b; color: #eef3f4; }
 .kartenknopf svg { width: 22px; height: 22px; display: block; margin: auto; }
-.suchfeldbox #hell { color: #f2c14e; }
-#ksuchfeld:focus ~ .kartenknopf { display: none; }
+#themen #hell { color: #f2c14e; }
 /* Straße, auf der wir fahren: schmale Zeile unten im Abbiegebalken */
 #anweisung.mitstrasse { padding-bottom: 23px; }
 #hierstrasse { position: absolute; left: 0; right: 0; bottom: 0; height: 20px; padding: 0 12px; font-size: 13px; font-weight: 600; line-height: 19px;
@@ -604,6 +603,43 @@ body.ohne-namen .markname, body.ohne-namen .meidtext { display: none !important;
 .meidmarke .meidtext { left: 22px; }
 .meidmarke .meidlaenge { bottom: 26px; }
 .favmarke::after, .parkmarke::after, .meidmarke::after, .stoermarke::after, .treffermarke::after { content: ''; position: absolute; inset: -7px; }
-.stoermarke, .treffermarke { position: relative; }
+/* KEIN position: relative auf Marken: überschreibt MapLibres position: absolute – die Marken rutschten dann im Seitenfluss untereinander (falsche Stelle, schwammen beim Zoomen). .maplibregl-marker ist schon absolut und trägt ::after. */
 .stoermarke, .stoermarke svg { width: 20px; height: 20px; }
 .treffermarke, .treffermarke svg { width: 20px; height: 27px; }
+
+/* Runde 70: Themen unter der Suchbox (Shops, Laden, Parken, Wetter; dazu Hell/Dunkel und Einstellungen) und ihre Symbole auf der Karte */
+#themen { display: flex; gap: 5px; padding: 0 2px 2px; }
+#themen button { flex: 1; height: 38px; border-radius: 11px; background: #1d3d44; border: 1px solid #2c5560; color: #a9c3c7;
+                 display: flex; align-items: center; justify-content: center; padding: 0; }
+#themen button svg { width: 22px; height: 22px; }
+#themen button b { font-size: 19px; font-weight: 800; }
+#themen button.an { color: #fff; border-color: transparent; }
+#themen button.an[data-thema=shops] { background: #8e44ad; }
+#themen button.an[data-thema=tanken] { background: #c2410c; }
+#themen button.an[data-thema=laden] { background: #16a34a; }
+#themen button.an[data-thema=parken] { background: #1d6fe0; }
+#themen button.an[data-thema=wetter] { background: #0e8fb0; }
+/* Marken: KEIN position: relative (siehe oben) */
+.themamarke { width: 20px; height: 20px; border-radius: 50%; border: 2px solid #fff; box-sizing: border-box; cursor: pointer;
+              display: flex; align-items: center; justify-content: center; color: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.5); }
+.themamarke svg { width: 12px; height: 12px; }
+.themamarke b { font-size: 11px; font-weight: 800; line-height: 1; }
+.themamarke.shops { background: #8e44ad; }
+.themamarke.blitzer { background: #4a4f57; }
+.themamarke.laden { background: #16a34a; }
+.themamarke.parken { background: #1d6fe0; }
+.themamarke::after { content: ''; position: absolute; inset: -7px; }
+.wettermarke { height: 24px; padding: 0 7px 0 3px; border-radius: 12px; background: rgba(15, 42, 48, .92); border: 2px solid #0e8fb0;
+               display: flex; align-items: center; gap: 2px; color: #fff; font-size: 12.5px; font-weight: 700; cursor: pointer;
+               box-shadow: 0 1px 3px rgba(0,0,0,.5); white-space: nowrap; }
+.wettermarke svg { width: 18px; height: 18px; }
+.wettermarke.glatt { border-color: #9be7ff; background: #1b4f8a; }
+
+/* Runde 74: Tankstellen; Belegung der Ladesäulen als Rand; Wetterwarnung am Schild */
+.themamarke.tanken { background: #c2410c; }
+.themamarke.laden.frei { box-shadow: 0 0 0 3px #a3e635, 0 1px 4px rgba(0,0,0,.6); }
+.themamarke.laden.belegt { box-shadow: 0 0 0 3px #ef4444, 0 1px 4px rgba(0,0,0,.6); }
+.themamarke.laden.gestoert { box-shadow: 0 0 0 3px #6b7280, 0 1px 4px rgba(0,0,0,.6); }
+.wettermarke.warnung { border: 2px solid #f59e0b; }
+.wettermarke b { margin-left: 3px; width: 14px; height: 14px; border-radius: 50%; background: #f59e0b; color: #111; font-size: 11px;
+                 line-height: 14px; text-align: center; font-weight: 900; }

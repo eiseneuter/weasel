@@ -5,14 +5,15 @@ Android route planner for **fixed routes**: plan a route once, save its exact li
 - Saved routes keep their exact line; TomTom only recalculates times and traffic along it.
 - Favourites, search with history, nearby search with green pins on the map, waypoints you pass without stopping, avoided streets and areas.
 - Drag the line to see at once how many minutes a detour costs; save changes to routes and favourites with one tap.
-- Road closures, accidents and roadworks appear on the map; closed streets ahead are bypassed for that drive only.
-- Optional HERE traffic data fills gaps in TomTom's traffic picture; your own measured drives still correct the final times.
+- Road closures, accidents and roadworks appear on the map; closed streets ahead are bypassed for that drive only. Symbols thin out as you zoom out, so the streets stay readable.
+- Map layers you switch on with one tap: fuel stations and EV chargers (with live charger availability and the detour time for stops along your route), parking, shops, and road weather with ice risk and weather warnings.
+- Optional HERE traffic data fills gaps in TomTom's traffic picture and supplies more up-to-date speed limits; your own measured drives still correct the final times.
 - 2D/3D driving view, light and dark map, English, German and Romanian.
 - Works with your own free TomTom API key (and optionally a free HERE key), entered in the app.
 
 | | | | |
 |---|---|---|---|
-| ![Home screen](bilder/beispiel-1.jpg) | ![Driving view](bilder/beispiel-2.jpg) | ![Nearby search](bilder/beispiel-3.jpg) | ![Dark mode](bilder/beispiel-4.jpg) |
+| ![Home screen](bilder/beispiel-1.jpg) | ![Driving view](bilder/beispiel-2.jpg) | ![Map layers: fuel, EV chargers, weather](bilder/beispiel-3.jpg) | ![Dark mode](bilder/beispiel-4.jpg) |
 
 The screenshots use an invented example route in Vienna.
 

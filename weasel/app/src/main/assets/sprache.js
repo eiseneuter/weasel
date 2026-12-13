@@ -20,7 +20,6 @@ const W = {
   'Language': ['Sprache', 'Limbă'],
   'Voice guidance': ['Sprachansagen', 'Ghidare vocală'],
   'Traffic on map': ['Verkehr auf der Karte', 'Trafic pe hartă'],
-  'Only driving-related places on map': ['Nur fahrrelevante Orte auf der Karte', 'Doar locuri utile la condus pe hartă'],
   'Position marker': ['Positionsmarke', 'Marcaj poziție'],
   'Weasel triangle': ['Wiesel-Dreieck', 'Triunghi nevăstuică'],
   'Weasel car': ['Wiesel-Auto', 'Mașină nevăstuică'],
@@ -105,6 +104,13 @@ const W = {
   'Road closed ahead. Rerouting.': ['Straße voraus gesperrt. Umleitung.', 'Drum închis în față. Recalculez.'],
   'Road closed – detour for this drive': ['Straße gesperrt – Umleitung für diese Fahrt', 'Drum închis – ocolire pentru această cursă'],
   'Road closed': ['Straße gesperrt', 'Drum închis'],
+  // Runde 70: Themen unter der Suchbox
+  'Shops': ['Geschäfte', 'Magazine'],
+  'EV charging': ['Ladesäulen', 'Stații de încărcare'],
+  'Fuel': ['Tankstellen', 'Benzinării'],
+  'Parking': ['Parken', 'Parcare'],
+  'Road weather': ['Straßenwetter', 'Vremea pe drum'],
+  'Needs a HERE key – enter it in Settings': ['Braucht einen HERE-Schlüssel – in den Einstellungen eintragen', 'Necesită o cheie HERE – introdu-o în Setări'],
   'Accident': ['Unfall', 'Accident'],
   'Roadworks': ['Baustelle', 'Lucrări'],
   'Hazard': ['Gefahr', 'Pericol'],
@@ -225,6 +231,9 @@ const MUSTER = [
     const t = { 'Road closed': ['Straße gesperrt', 'Drum închis'], Accident: ['Unfall', 'Accident'], Roadworks: ['Baustelle', 'Lucrări'], Hazard: ['Gefahr', 'Pericol'] }[m[1]];
     return (sp === 'de' ? t[0] : t[1]) + (m[2] || '') + (m[3] ? (sp === 'de' ? ' – bis ' : ' – până la ') + m[3] : '');
   }],
+  [/^(.*, -?\d+ °C)( – risk of ice)?( – warning: (.+))?$/, (m, s) => m[1] + (m[2] ? (s === 'de' ? ' – Glättegefahr' : ' – pericol de polei') : '') + (m[3] ? (s === 'de' ? ' – Warnung: ' : ' – avertizare: ') + m[4] : '')],
+  [/^\+(\d+) min detour$/, '+$1 min Umweg', '+$1 min ocol'],
+  [/^(\d+) of (\d+) free$/, '$1 von $2 frei', '$1 din $2 libere'],
   [/^(\d+) within 10 km – marked green on the map$/, '$1 im Umkreis von 10 km – grün auf der Karte markiert', '$1 pe o rază de 10 km – marcate cu verde pe hartă'],
   [/^Favorite "(.*)" was moved$/, 'Favorit „$1“ wurde verschoben', 'Favoritul „$1” a fost mutat'],
   [/^Saves the new place as "(.*)"$/, 'Speichert die neue Stelle als „$1“', 'Salvează noul loc ca „$1”'],

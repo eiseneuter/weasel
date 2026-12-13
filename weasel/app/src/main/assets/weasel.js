@@ -28,7 +28,7 @@ const ANSAGE_FERN_M = 300;
 const ANSAGE_NAH_M = 60;
 const IASI = { lat: 47.1585, lng: 27.6014 };
 
-let einst = Object.assign({ key: '', ton: true, verkehrkarte: true, sprache: 'en', marker: 'dreieck', dunkel: false, nurFahrorte: true, namen: true },
+let einst = Object.assign({ key: '', ton: true, verkehrkarte: true, sprache: 'en', marker: 'dreieck', dunkel: false, namen: true },
   lade('einstellungen', {}));
 delete einst.pc; delete einst.kacheln;          // PC-Abgleich und Kachel-Schalter gibt es nicht mehr
 setzeSprache(einst.sprache);
@@ -293,8 +293,15 @@ function rechteckAbstandM(r, q) {
 const alsTomTomRechteck = r => ({ southWestCorner: { latitude: +r.s.toFixed(6), longitude: +r.w.toFixed(6) },
   northEastCorner: { latitude: +r.n.toFixed(6), longitude: +r.o.toFixed(6) } });
 
+/** Wo gesucht wird, der Reihe nach: 1. sichtbarer Kartenausschnitt (Karte offen), 2. aktuelle Position (GPS der
+ *  letzten 2 min), 3. letzte bekannte Position. */
+function suchMitte() {
+  if (karte && ansicht === 'fahrt') { const c = karte.getCenter(); return { lat: c.lat, lng: c.lng }; }
+  if (letztePos && Date.now() - letzteGpsZeit < 120000) return letztePos;
+  return letztePos || IASI;
+}
 async function sucheOrte(text) {
-  const p = letztePos || IASI;
+  const p = suchMitte();
   const q = new URLSearchParams({ key: einst.key, limit: 20, language: tomtomSprache(), lat: p.lat, lon: p.lng });
   const d = await holeJson(`https://api.tomtom.com/search/2/search/${encodeURIComponent(text)}.json?${q}`);
   return (d.results || []).map(r => {
@@ -304,11 +311,10 @@ async function sucheOrte(text) {
   });
 }
 
-// Allgemeine Suche („Lidl“): alle Treffer im Umkreis von 10 km um die Position – ohne GPS um die zuletzt bekannte,
-// ganz ohne um die Kartenmitte. Nächste zuerst.
+// Allgemeine Suche („Lidl“): alle Treffer im Umkreis von 10 km um die Suchmitte (suchMitte). Nächste zuerst.
 const UMKREIS_M = 10000;
 async function sucheUmkreis(text) {
-  const c = karte && karte.getCenter(), p = letztePos || (c ? { lat: c.lat, lng: c.lng } : IASI);
+  const p = suchMitte();
   const q = new URLSearchParams({ key: einst.key, limit: 100, language: tomtomSprache(), lat: p.lat, lon: p.lng,
     radius: UMKREIS_M, typeahead: 'false' });
   const d = await holeJson(`https://api.tomtom.com/search/2/search/${encodeURIComponent(text)}.json?${q}`);
@@ -411,7 +417,6 @@ function zeigeStart() {
   $('#herekey').value = einst.hereKey || '';
   $('#ton').checked = einst.ton;
   $('#verkehrkarte').checked = einst.verkehrkarte;
-  $('#nurfahrorte').checked = einst.nurFahrorte;
   $('#namen').checked = einst.namen !== false;
   $('#mitschnitt').checked = einst.mitschnitt !== false;
   $('#marker').value = einst.marker;
@@ -430,10 +435,14 @@ function zeigeFahrt() {
   }, SCHIEBEN_MS + 20);
 }
 
-// Neustart der App: keine Route mehr im Speicher – das Kartensymbol öffnet dann eine leere Karte.
-// Ausnahme: Android hat die App im Hintergrund beendet und legt sie neu an (?wieder=1) – dann bleibt die Fahrt.
-const WIEDER = /[?&]wieder=1/.test(location.search);
+// Öffnen der App: Sie kommt so wieder, wie man sie verlassen hat (Ansicht, Route, Planung) – wenn Android sie neu
+// anlegt (?wieder=1) oder sie zuletzt vor weniger als 12 h benutzt wurde. Nötig, weil manche Telefone (Xiaomi)
+// Apps im Hintergrund ganz beenden: Das Öffnen sieht dann aus wie ein Neustart. Erst nach längerer Pause beginnt
+// sie leer auf dem Startbildschirm. Eine laufende Zeitmessung nach mehr als 30 min Pause nicht fortsetzen.
+const PAUSE_MS = Date.now() - lade('pauseZeit', 0);
+const WIEDER = /[?&]wieder=1/.test(location.search) || PAUSE_MS < 12 * 3600000;
 if (!WIEDER) { speichere('aktiveFahrt', null); speichere('messung', null); }
+else if (!/[?&]wieder=1/.test(location.search) && PAUSE_MS > 30 * 60000) speichere('messung', null);
 
 // ------------------------------------------------------------ Home: Kacheln
 
@@ -1013,7 +1022,6 @@ $('#keyinfo').onclick = () => { const h = $('#keyhilfe'); h.hidden = !h.hidden; 
 const zeigeNamenEinst = () => document.body.classList.toggle('ohne-namen', einst.namen === false);
 zeigeNamenEinst();
 $('#namen').onchange = e => { einst.namen = e.target.checked; speichere('einstellungen', einst); zeigeNamenEinst(); };
-$('#nurfahrorte').onchange = e => { einst.nurFahrorte = e.target.checked; speichere('einstellungen', einst); zeigeOrte(); };
 // GPS-Mitschnitt: Java schreibt jede rohe Messung in eine Datei auf dem Telefon (zum Auswerten am PC)
 const meldeMitschnitt = () => { if (window.Android && Android.gpsMitschnitt) Android.gpsMitschnitt(einst.mitschnitt !== false); };
 meldeMitschnitt();
@@ -1105,6 +1113,9 @@ function karteEinrichten() {
   gleiten = null;
   zeigeMeiden();
   zeigeParken();
+  zeigeStoerungen();          // die Karte kann neu sein (hell/dunkel): Symbole wieder drauf
+  themenNeuAufKarte();
+  karteHaken();
   karte.resize();
 }
 
@@ -1150,8 +1161,8 @@ function ebenenAnlegen() {
     paint: { 'circle-radius': 8, 'circle-color': '#1f9d4c', 'circle-stroke-color': '#fff', 'circle-stroke-width': 3,
       'circle-pitch-alignment': 'map' } });
 }
-// Beim Fahren nur Orte zeigen, die fürs Fahren zählen (Tanken/Laden/Werkstatt, Parken, Bahnhof/Flughafen, Krankenhaus/Apotheke);
-// Läden, Lokale, Banken, Behörden, Hotels usw. fallen weg. Gilt auch bei offener Suchbox.
+// Orte der TomTom-Karte: immer die, die fürs Fahren zählen (Tanken/Laden/Werkstatt, Parken, Bahnhof/Flughafen, Krankenhaus);
+// Läden, Lokale, Banken, Behörden, Hotels usw. nur mit dem Shops-Knopf in der Themenzeile (früher Schalter in den Einstellungen).
 // Aus „transport“ und „healthcare“ zählt nur ein Teil: Bahnhof/Flughafen ja, Bus-/Tram-Halt und Taxistand nein;
 // Krankenhaus ja, Praxen und Apotheken nein (die tauchen sonst bei nahem Zoom massenhaft auf).
 const FAHR_ORTE = ['driving', 'parking'];
@@ -1159,14 +1170,20 @@ const FAHR_NICHT = ['bus_station', 'bus_stop', 'public_transport_station', 'publ
 let ortsEbenen = [];
 function zeigeOrte() {
   if (!karte) return;
-  const nur = einst.nurFahrorte !== false;
+  const th = einst.themen || {}, nur = !th.shops;
+  // eigene Symbole an → dieselbe Art aus der Karte nehmen (sonst doppelt)
+  const weg = [], kat = ['to-string', ['get', 'category']];
+  if (th.tanken) weg.push(['==', kat, 'fuel_station']);
+  if (th.laden) weg.push(['>=', ['index-of', 'charg', kat], 0], ['>=', ['index-of', 'electric', kat], 0]);
+  if (th.parken) weg.push(['==', ['to-string', ['get', 'group']], 'parking']);
   for (const e of ortsEbenen) {
     try {
       if (!karte.getLayer(e.id)) continue;
       const gruppe = ['any', ['match', ['get', 'group'], FAHR_ORTE, true, false],
         ['all', ['==', ['get', 'group'], 'transport'], ['match', ['get', 'category'], FAHR_NICHT, false, true]],
         ['==', ['get', 'category'], 'hospital']];
-      karte.setFilter(e.id, nur ? (e.filter ? ['all', e.filter, gruppe] : gruppe) : e.filter);
+      const teile = [e.filter, nur ? gruppe : null, weg.length ? ['!', ['any', ...weg]] : null].filter(Boolean);
+      karte.setFilter(e.id, teile.length > 1 ? ['all', ...teile] : teile[0] || null);
     } catch { /* Stil lädt gerade */ }
   }
 }
@@ -1750,6 +1767,16 @@ async function tomtomStoerungen(st) {
   }
   return aus;
 }
+/** Wo das Symbol hin soll: wo die Störung die Route erreicht (ihr erster Punkt ≤ 40 m an der Linie), sonst
+ *  die Mitte ihrer Strecke – nicht ihr Anfang, der bei langen Sperrungen weit weg von der Route liegen kann. */
+function stoerOrt(s, st) {
+  const P = st.map(q => xy(q[0], q[1]));
+  for (const q of s.strecke) {
+    const [x, y] = xy(q[0], q[1]), n = naechster(x, y, P, 0, P.length - 1);
+    if (n.dist <= 40) return q;
+  }
+  return s.strecke[Math.floor((s.strecke.length - 1) / 2)];
+}
 /** Liegt die Störung an diesem Routenstück (≤ 40 m)? */
 function stoerungAnStueck(s, st) {
   const P = st.map(q => xy(q[0], q[1]));
@@ -1775,8 +1802,67 @@ function zeigeStoerungen() {
       const bis = s.bis && new Date(s.bis) - Date.now() < 7 * 864e5 ? ` – until ${uhr(new Date(s.bis))}` : '';
       fahrtStatus(STOER_TEXT[s.art] + (s.text && s.text !== STOER_TEXT[s.art] ? ': ' + s.text : '') + bis);
     });
-    hereStoerMarken.push(new maplibregl.Marker({ element: el }).setLngLat([s.lng, s.lat]).addTo(karte));
+    const m = new maplibregl.Marker({ element: el }).setLngLat([s.lng, s.lat]).addTo(karte);
+    m.stoerung = s;
+    hereStoerMarken.push(m);
   }
+  karteHaken();
+  symboleSichtbar();
+}
+/** Nicht zupflastern (Großstadt: Hunderte Störungen, dazu Shops, Parkplätze …): je nach Zoom nur das Wichtige, und
+ *  nie zwei Symbole übereinander. Reihenfolge: Wetter, Störungen (auf der Route vor daneben, Sperrung vor Unfall vor
+ *  Baustelle vor Gefahr), Parken, Laden, Shops.
+ *  Störungen: weit draußen sagen sie nichts mehr (die Linie mit ihren Staufarben zeigt das Wesentliche, um Sperrungen
+ *  wird ohnehin gerechnet): unter Zoom 11 keine · 11–13 Sperrungen/Unfälle auf der Route · 13–14,5 Sperrungen/
+ *  Unfälle überall, Baustellen/Gefahren auf der Route · ab 14,5 alles. Orte ab 13, Wetter immer. */
+const STOER_RANG = { sperre: 0, unfall: 1, bau: 2, gefahr: 3 }, SYMBOL_LUFT_PX = 8;
+const stoerSichtbar = () => symboleSichtbar();
+function symboleSichtbar() {
+  if (!karte) return;
+  const z = karte.getZoom(), wichtig = s => s.art === 'sperre' || s.art === 'unfall', auf = s => s.off != null && s.off >= 0;
+  const gezeigt = [];
+  const setze = (m, zeigen, w, h) => {
+    if (zeigen) {
+      const p = karte.project(m.getLngLat());
+      if (gezeigt.some(q => Math.abs(q.x - p.x) < (q.w + w) / 2 + SYMBOL_LUFT_PX && Math.abs(q.y - p.y) < (q.h + h) / 2 + SYMBOL_LUFT_PX)) zeigen = false;
+      else gezeigt.push({ x: p.x, y: p.y, w, h });
+    }
+    m.getElement().style.display = zeigen ? '' : 'none';
+  };
+  // Wetter zuerst: höchstens 7 Punkte, gerade in der Übersicht nützlich
+  for (const m of (themaMarken.wetter || new Map()).values()) setze(m, !!einst.themen.wetter, 60, 24);
+  const reihe = hereStoerMarken.slice().sort((a, b) =>
+    (auf(b.stoerung) - auf(a.stoerung)) || (STOER_RANG[a.stoerung.art] - STOER_RANG[b.stoerung.art]));
+  for (const m of reihe) {
+    const s = m.stoerung;
+    setze(m, z >= 14.5 || (z >= 13 ? wichtig(s) || auf(s) : z >= 11 && wichtig(s) && auf(s)), 20, 20);
+  }
+  for (const t of THEMEN_REIHE) {
+    if (t === 'wetter') continue;
+    for (const m of (themaMarken[t] || new Map()).values()) setze(m, !!einst.themen[t] && z >= THEMEN[t].abZoom, 20, 20);
+  }
+}
+/** Einmal je Karte (sie wird beim Wechsel hell/dunkel neu angelegt): nach jeder Bewegung Symbole ordnen und Themen
+ *  bei Bedarf nachladen. */
+let hakenKarte = null;
+function karteHaken() {
+  if (!karte || hakenKarte === karte) return;
+  hakenKarte = karte;
+  // Shops nach jeder Bewegung neu abgleichen: TomTom zeichnet je nach Zoom andere Orte
+  karte.on('moveend', () => { if (einst.themen.shops && themaDaten.shops) zeigeThema('shops'); symboleSichtbar(); themenBewegt(); belegungHolen(); });
+  // Orte der TomTom-Karte antippen: Pin-Box wie bei Suchtreffern (Start, Ziel, Stopp …)
+  karte.on('click', e => {
+    if (zielScharf || zielOffen || !F || !ortsEbenen.length) return;
+    let f;
+    try {
+      const ids = ortsEbenen.map(o => o.id).filter(id => karte.getLayer(id));
+      f = karte.queryRenderedFeatures([[e.point.x - 14, e.point.y - 14], [e.point.x + 14, e.point.y + 14]], { layers: ids })
+        .find(f => f.geometry.type === 'Point' && (f.properties || {}).name);
+    } catch { return; }
+    if (!f) return;
+    const [lng, lat] = f.geometry.coordinates;
+    zeigeOrtAufKarte({ name: f.properties.name, lat, lng }, false);
+  });
 }
 /** Lage der Störungen entlang der laufenden Route (für Ansage und Umleitung), sonst -1. */
 function stoerungAufRoute(s) {
@@ -1811,10 +1897,17 @@ async function hereFlussHolen() {
     if (F.eta && !F.ziel) zeigeEta(F.eta, false);
   } catch (e) { hereFehler(e); }
 }
-/** Störungen an der Route: TomTom immer, HERE zusätzlich (wenn an). Doppelte (gleiche Art, ≤ 60 m) nur einmal. */
+/** Störungen an der Route: TomTom immer, HERE zusätzlich (wenn an). Doppelte (gleiche Art, ≤ 60 m) nur einmal.
+ *  Gedächtnis je Fahrt: abgefragt wird nur der Korridor der AKTUELLEN Linie – nach einer Umleitung läge die Sperrung
+ *  außerhalb und „verschwände“, die Originalstrecke käme zurück, die Sperrung wäre wieder da … (Berlin: 2× je
+ *  Sekunde hin und her). Darum gilt eine Störung als weg nur, wenn ihre Stelle neu abgefragt wurde und sie dort
+ *  fehlt, oder wenn sie 20 min nicht mehr gemeldet wurde. Fällt eine Quelle aus, bleibt ihr letzter Stand. */
+const STOER_VERGESSEN_MS = 20 * 60000;
+let stoerAbruf = 0;
 async function hereStoerungenHolen() {
   const st = hereStueck();
   if (!st) return;
+  const fahrt = F, nr = ++stoerAbruf;
   const [tt, he] = await Promise.all([
     einst.key ? tomtomStoerungen(st).catch(() => null) : null,
     hereAn() ? (async () => {
@@ -1822,13 +1915,21 @@ async function hereStoerungenHolen() {
       try { const l = leseStoerungen(await holeHere('incidents', st, 40, '&lang=' + sprache)); hereFehlerZahl = 0; return l; }
       catch (e) { hereFehler(e); return null; }
     })() : null]);
-  if (!F || (tt == null && he == null)) return;
+  if (!F || F !== fahrt || nr !== stoerAbruf || (tt == null && he == null)) return;   // veraltete Antwort: weg
+  const jetzt = Date.now(), gem = fahrt.stoerGedaechtnis = fahrt.stoerGedaechtnis || new Map();
+  const neu = [...(tt || []), ...(he || [])].filter(x => stoerungAnStueck(x, st));
+  const gemeldet = new Set(neu.map(x => x.id));
+  for (const x of neu) { [x.lat, x.lng] = stoerOrt(x, st); gem.set(x.id, { s: x, zeit: jetzt }); }
+  for (const [id, g] of gem) {
+    const quelleDa = id.startsWith('tt:') ? tt != null : he != null;
+    const weg = !gemeldet.has(id) && quelleDa && stoerungAnStueck(g.s, st);    // Stelle abgefragt, nicht mehr gemeldet
+    if (weg || jetzt - g.zeit > STOER_VERGESSEN_MS) gem.delete(id);
+  }
   const alle = [];
-  for (const x of [...(tt || []), ...(he || [])]) {
-    if (!stoerungAnStueck(x, st)) continue;
+  for (const { s: x } of gem.values()) {
     const doppelt = alle.find(y => y.art === x.art && abstandM({ lat: y.lat, lng: y.lng }, { lat: x.lat, lng: x.lng }) < 60);
     if (doppelt) { doppelt.gesperrt = doppelt.gesperrt || x.gesperrt; if (!doppelt.text) doppelt.text = x.text; continue; }
-    alle.push(x);
+    alle.push({ ...x });
   }
   hereStoerungen = alle;
   hereStoerungen.forEach(x => { x.off = stoerungAufRoute(x); });
@@ -1872,12 +1973,13 @@ function hereSteuern() {
 function hereNeueStrecke() {
   if (Date.now() - hereZuletzt < 30000) {       // gerade erst geholt: nur neu auf die Strecke legen
     hereStoerungen.forEach(st => { st.off = stoerungAufRoute(st); });
+    stoerSichtbar();
     stauGemalt = ''; maleStau();
     return;
   }
   hereZuletzt = Date.now();
   hereTimer.forEach(clearInterval); hereTimer = []; hereTimerArt = '';
-  hereSteuern();
+  hereSteuern();  if (einst.themen.wetter) wetterHolen();
 }
 
 /** Feste Route: Abschnitte, die durch eine HERE-Sperrung führen, nur für diese Fahrt umleiten. Die Originale werden
@@ -1886,6 +1988,11 @@ function hereNeueStrecke() {
 let umleitenLaeuft = false;
 async function umleitenUmSperren() {
   if (!F || F.route.frei || F.route.leer || !linieGueltig(F.route) || umleitenLaeuft) return;
+  // Notbremse gegen Hin und Her: mehr als 4 Umleitungen in einer Minute → 5 min lang die jetzige Linie behalten
+  const jetzt = Date.now();
+  F.umleitZeiten = (F.umleitZeiten || []).filter(t => jetzt - t < 60000);
+  if (F.umleitPause > jetzt) return;
+  if (F.umleitZeiten.length >= 4) { F.umleitPause = jetzt + 300000; F.umleitZeiten = []; return; }
   const fahrt = F, r = F.route, P = r.punkte;
   fahrt.umleitungAlt = fahrt.umleitungAlt || {};
   umleitenLaeuft = true;
@@ -1913,6 +2020,7 @@ async function umleitenUmSperren() {
     }
   } finally { umleitenLaeuft = false; }
   if (!neu || F !== fahrt) return;
+  fahrt.umleitZeiten.push(Date.now());
   if (umgeleitet) { sprich('Road closed ahead. Rerouting.'); fahrtStatus('Road closed – detour for this drive'); trifftGesagt(fahrt); }
   hereZuletzt = 0;                                // neue Straßen: HERE-Fluss gleich für sie holen
   ladeGrundroute(fahrt);
@@ -1938,6 +2046,321 @@ async function besteMitHere(e) {
     bew.forEach((z, i) => { if (z < bew[k] - 30) k = i; });      // nur wechseln, wenn es wirklich schneller ist
     return alle[k];
   } catch { return e; }
+}
+
+// ------------------------------------------------------------ Themen auf der Karte (Runde 70)
+// Unter der Suchbox ein- und ausschalten (gemerkt), von links: Tankstellen, Ladesäulen, Parkplätze, Shops, Straßenwetter.
+// · Tankstellen/Ladesäulen (Runde 74): TomTom im Ausschnitt (nearbySearch) und entlang der Route mit Umwegzeit
+//   (searchAlongRoute, höchstens 10 min Umweg), dazu HERE im Ausschnitt, falls Schlüssel da. Dasselbe Ziel von mehreren
+//   Quellen (≤ 50 m) nur einmal; Vorrang: Route (hat den Umweg) vor TomTom (hat die Belegung) vor HERE.
+//   Ladesäulen: Belegung live (TomTom chargingAvailability) als farbiger Rand – grün frei, rot belegt, grau gestört;
+//   nur für sichtbare, höchstens 10 Abfragen je Kartenbewegung, 5 min gemerkt.
+//   Die eigenen Tankstellen-/Lade-/Park-Symbole der TomTom-Karte sind aus, solange der Knopf an ist (sonst doppelt).
+//   (Blitzer gab es kurz: HERE liefert sie im Gratisplan nicht, OpenStreetMap/Overpass war nicht verlässlich – entfernt.)
+// · Shops/Laden/Parken: HERE-Ortssuche (browse) im sichtbaren Ausschnitt, erst ab Zoom 13. Sparsam: neu nur, wenn die
+//   Karte deutlich weiter ist (40 % des Radius) oder weiter herausgezoomt, und höchstens alle 20 s je Thema.
+//   Tipp auf ein Symbol öffnet die Pin-Box (Start, Ziel, Stopp …).
+// · Wetter: HERE Weather (aktuelle Beobachtung + Warnungen des Wetterdienstes) auf der Route alle 10 km voraus (höchstens 6 Punkte, dazu das Ziel),
+//   ohne Route in der Kartenmitte; alle 15 min neu. Glättegefahr (≤ 2 °C und Niederschlag oder sehr feucht) hervorgehoben.
+//   Warnungen (Unwetter, Glatteis …) gelten für einen Ort und ein Tagesviertel, ohne Strecke: Warnungen entlang einer
+//   Route (/v3/alerts, Flächen) sind im HERE-Gratisplan gesperrt (403) – darum kein automatisches Meiden.
+const THEMEN = {
+  tanken:  { here: false, abZoom: 12, kat: '700-7600-0116', tt: '7311', ttFrage: 'gas station', name: 'Fuel',
+             svg: '<svg viewBox="0 0 24 24"><path d="M5 21 V5 a2 2 0 0 1 2-2 h6 a2 2 0 0 1 2 2 V21 Z M7 5.5 V10 H13 V5.5 Z" fill="currentColor" fill-rule="evenodd"/><path d="M15 9 H17 a1.5 1.5 0 0 1 1.5 1.5 V17 a1.5 1.5 0 0 0 3 0 V8.5 L19 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>' },
+  shops:   { here: true, abZoom: 13, kat: '600-6300-0066,600-6000-0061,600-6100-0062', name: 'Shop',
+             svg: '<svg viewBox="0 0 24 24"><path d="M5 8 H19 L18 20.5 H6 Z" fill="currentColor"/><path d="M9 10 V7 a3 3 0 0 1 6 0 V10" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>' },
+  laden:   { here: false, abZoom: 13, kat: '700-7600-0322', tt: '7309', ttFrage: 'charging station', name: 'EV charging',
+             svg: '<svg viewBox="0 0 24 24"><path d="M13.5 1.5 L4.5 13.5 H11 L9.8 22.5 L19.5 10 H13 Z" fill="currentColor"/></svg>' },
+  parken:  { here: true, abZoom: 13, kat: '800-8500-0000,800-8500-0177,800-8500-0178', name: 'Parking', svg: '<b>P</b>' },
+  wetter:  { here: true, abZoom: 0 },
+};
+const THEMEN_REIHE = ['wetter', 'tanken', 'laden', 'parken', 'shops'];   // Vorrang beim Ausdünnen
+const THEMA_NEU_MS = 20000, WETTER_MS = 15 * 60000, WETTER_ABSTAND_M = 10000;
+einst.themen = einst.themen || {};
+// früherer Schalter „Nur fahrrelevante Orte“ aus: entspricht dem Shops-Knopf an
+if (einst.nurFahrorte === false && !('shops' in einst.themen)) einst.themen.shops = true;
+delete einst.nurFahrorte;
+delete einst.themen.blitzer;   // Blitzer gab es kurz (Runde 70), ohne verlässliche Quelle wieder entfernt
+const themaDaten = {}, themaMarken = {}, themaStand = {}, themaLaeuft = {};
+const themaRoute = {};              // Tanken/Laden entlang der Route: { linie, liste }
+
+/** Knöpfe unter der Suchbox. */
+function zeigeThemenKnoepfe() {
+  for (const b of document.querySelectorAll('#themen button[data-thema]')) b.classList.toggle('an', !!einst.themen[b.dataset.thema]);
+}
+for (const b of document.querySelectorAll('#themen button[data-thema]')) {
+  b.addEventListener('click', () => {
+    const t = b.dataset.thema;
+    // Shops: alle Orte der TomTom-Karte (Läden, Lokale, Banken …) statt nur der fahrrelevanten, dazu Läden von HERE
+    // (Supermärkte, Lebensmittel, Einkaufszentren) – die gehen auch ohne HERE-Schlüssel, dann eben nur TomTom
+    if (!einst.themen[t] && THEMEN[t].here && !einst.hereKey && t !== 'shops') { fahrtStatus('Needs a HERE key – enter it in Settings'); return; }
+    einst.themen[t] = !einst.themen[t];
+    speichere('einstellungen', einst);
+    zeigeThemenKnoepfe();
+    if (t === 'shops' || t === 'tanken' || t === 'laden' || t === 'parken') zeigeOrte();
+    if (einst.themen[t]) { themaStand[t] = null; themaHolen(t); themaEntlangRoute(t); }
+    else { (themaMarken[t] || new Map()).forEach(m => m.remove()); themaMarken[t] = new Map(); }
+  });
+}
+zeigeThemenKnoepfe();
+
+/** Karte bewegt (oder neue Route): Themen nachladen, wo nötig. */
+function themenBewegt() { for (const t of THEMEN_REIHE) if (einst.themen[t]) themaHolen(t); }
+
+/** Sichtbarer Ausschnitt: Mitte und halbe Diagonale in Metern. */
+function ausschnitt() {
+  const b = karte.getBounds(), c = karte.getCenter();
+  return { lat: c.lat, lng: c.lng, r: abstandM({ lat: b.getNorth(), lng: b.getEast() }, { lat: b.getSouth(), lng: b.getWest() }) / 2, b };
+}
+
+async function themaHolen(t) {
+  if (!karte || !F || themaLaeuft[t] || !einst.themen[t]) return;
+  if (THEMEN[t].here && !einst.hereKey) return;
+  karteHaken();
+  const z = karte.getZoom(), a = ausschnitt(), alt = themaStand[t], jetzt = Date.now();
+  if (t === 'wetter') return wetterHolen();
+  if (z < THEMEN[t].abZoom) { symboleSichtbar(); return; }
+  const r0 = Math.max(800, Math.min(5000, a.r));
+  if (alt && (jetzt - alt.zeit < THEMA_NEU_MS || (abstandM(alt, a) < alt.r * 0.4 && r0 <= alt.r * 1.3 && jetzt - alt.zeit < 3600000))) return;
+  themaLaeuft[t] = true;
+  try {
+    const r = Math.round(r0);
+    const sprache = { de: 'de-DE', ro: 'ro-RO' }[einst.sprache] || 'en-US';
+    const vonHere = async () => {
+      if (!einst.hereKey) return [];
+      const q = new URLSearchParams({ at: `${a.lat.toFixed(5)},${a.lng.toFixed(5)}`, in: `circle:${a.lat.toFixed(5)},${a.lng.toFixed(5)};r=${r}`,
+        categories: THEMEN[t].kat, limit: 100, lang: sprache, apiKey: einst.hereKey });
+      const d = await holeJson('https://browse.search.hereapi.com/v1/browse?' + q, 12000);
+      return (d.items || []).map(it => {
+        const adr = ((it.address || {}).label || '').replace(it.title + ', ', '');
+        return { id: it.id, name: it.title, adresse: adr, lat: it.position.lat, lng: it.position.lng };
+      });
+    };
+    const vonTomtom = async () => {
+      if (!THEMEN[t].tt) return [];
+      const q = new URLSearchParams({ key: einst.key, lat: a.lat.toFixed(5), lon: a.lng.toFixed(5), radius: r, categorySet: THEMEN[t].tt,
+        limit: 100, language: tomtomSprache() });
+      const d = await holeJson('https://api.tomtom.com/search/2/nearbySearch/.json?' + q, 12000);
+      return (d.results || []).map(ttOrt);
+    };
+    // eine Quelle darf ausfallen; nur wenn alle scheitern, zählt der Fehler
+    const erg = await Promise.allSettled([vonTomtom(), vonHere()]);
+    if (erg.every(e => e.status === 'rejected')) throw erg[1].reason || erg[0].reason;
+    if (erg[1].status === 'rejected' && [401, 403].includes(erg[1].reason.code) && !THEMEN[t].tt) throw erg[1].reason;
+    const liste = vereineOrte(...erg.map(e => e.status === 'fulfilled' ? e.value : []));
+    themaStand[t] = { lat: a.lat, lng: a.lng, r, zeit: Date.now() };
+    if (!einst.themen[t]) return;
+    themaDaten[t] = liste;
+    zeigeThema(t);
+  } catch (e) {
+    themaStand[t] = { ...(themaStand[t] || a), zeit: Date.now() };       // nicht gleich wieder versuchen
+    if (e.code === 401 || e.code === 403) fahrtStatus('HERE not reachable – check the HERE key in Settings');
+  } finally { themaLaeuft[t] = false; }
+}
+
+/** TomTom-Suchtreffer → Ort (mit Umweg in Sekunden bei Suche entlang der Route und Belegungs-ID bei Ladesäulen). */
+function ttOrt(x) {
+  const ds = (x.dataSources || {}).chargingAvailability;
+  return { id: 'tt:' + x.id, name: (x.poi || {}).name || '', adresse: (x.address || {}).freeformAddress || '',
+    lat: x.position.lat, lng: x.position.lon, umweg: x.detourTime, beleg: ds ? ds.id : null };
+}
+/** Listen zusammenführen: ein Ort, den eine frühere Liste schon hat (≤ 50 m), kommt nicht noch einmal. */
+function vereineOrte(...listen) {
+  const aus = [];
+  for (const l of listen) for (const o of l) {
+    const da = aus.find(x => abstandM(x, o) < 50);
+    if (!da) aus.push({ ...o });
+    else { if (da.umweg == null && o.umweg != null) da.umweg = o.umweg; if (!da.beleg && o.beleg) da.beleg = o.beleg; }
+  }
+  return aus;
+}
+/** Tanken/Laden entlang der aktuellen Route (TomTom, höchstens 10 min Umweg) – einmal je neuer Linie. */
+async function themaEntlangRoute(t) {
+  if (!THEMEN[t] || !THEMEN[t].tt || !einst.themen[t] || !F || !F.linie || F.linie.length < 2) return;
+  const linie = F.linie;
+  if (themaRoute[t] && themaRoute[t].linie === linie) return;
+  themaRoute[t] = { linie, liste: [] };
+  const schritt = Math.max(1, Math.ceil(linie.length / 1500));
+  const punkte = linie.filter((_, i) => i % schritt === 0 || i === linie.length - 1).map(p => ({ lat: p[0], lon: p[1] }));
+  try {
+    const q = new URLSearchParams({ key: einst.key, maxDetourTime: 600, limit: 20, language: tomtomSprache() });
+    const d = await holeJson(`https://api.tomtom.com/search/2/searchAlongRoute/${encodeURIComponent(THEMEN[t].ttFrage)}.json?` + q, 15000,
+      { route: { points: punkte } });
+    if (!themaRoute[t] || themaRoute[t].linie !== linie) return;
+    // ohne Kategoriefilter gesucht (mit Filter liefert TomTom für Ladesäulen nichts) – darum hier nach Kategorie sieben
+    themaRoute[t].liste = (d.results || []).filter(x => ((x.poi || {}).categorySet || []).some(c => String(c.id) === THEMEN[t].tt)).map(ttOrt);
+    zeigeThema(t);
+  } catch { /* dann eben nur der Ausschnitt */ }
+}
+function themenEntlangRoute() { for (const t of ['tanken', 'laden']) themaEntlangRoute(t); }
+
+/** Belegung der sichtbaren Ladesäulen (TomTom), als Rand am Symbol: grün frei, rot belegt, grau gestört. */
+const belegCache = new Map();       // Belegungs-ID → { zeit, frei, gesamt, art }
+let belegLaeuft = false;
+async function belegungHolen() {
+  if (belegLaeuft || !karte || !einst.themen.laden || !themaMarken.laden) return;
+  belegLaeuft = true;
+  try {
+    const b = karte.getBounds(), jetzt = Date.now();
+    const offen = [...themaMarken.laden.values()].map(m => m.ort)
+      .filter(o => o && o.beleg && b.contains([o.lng, o.lat]) && !(belegCache.get(o.beleg) && jetzt - belegCache.get(o.beleg).zeit < 300000))
+      .slice(0, 10);
+    for (const o of offen) {
+      try {
+        const d = await holeJson(`https://api.tomtom.com/search/2/chargingAvailability.json?key=${einst.key}&chargingAvailability=${o.beleg}`, 10000);
+        let frei = 0, belegt = 0, kaputt = 0, gesamt = 0;
+        for (const c of d.connectors || []) {
+          const a = (c.availability || {}).current || {};
+          frei += a.available || 0; belegt += (a.occupied || 0) + (a.reserved || 0); kaputt += a.outOfService || 0; gesamt += c.total || 0;
+        }
+        const art = frei > 0 ? 'frei' : belegt > 0 ? 'belegt' : kaputt > 0 ? 'gestoert' : '';
+        belegCache.set(o.beleg, { zeit: Date.now(), frei, gesamt, art });
+      } catch { belegCache.set(o.beleg, { zeit: Date.now(), art: '' }); }
+    }
+    for (const m of themaMarken.laden.values()) belegZeigen(m);
+  } finally { belegLaeuft = false; }
+}
+function belegZeigen(m) {
+  const c = m.ort && m.ort.beleg && belegCache.get(m.ort.beleg), el = m.getElement();
+  for (const k of ['frei', 'belegt', 'gestoert']) el.classList.toggle(k, !!c && c.art === k);
+}
+
+/** HERE-Laden, den die TomTom-Karte gerade sichtbar zeigt (gleicher Name, höchstens 60 m)? Dann kein zweites Symbol.
+ *  Nur gezeichnete TomTom-Orte zählen – TomTom blendet viele aus Platzgründen aus, die sollen von HERE kommen. */
+function tomtomHatOrt() {
+  const norm = s => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+  let orte = [];
+  try {
+    orte = karte.queryRenderedFeatures({ layers: ortsEbenen.map(e => e.id).filter(id => karte.getLayer(id)) });
+  } catch { return () => false; }
+  orte = orte.filter(f => f.geometry.type === 'Point' && f.properties.name)
+    .map(f => ({ n: norm(f.properties.name), lng: f.geometry.coordinates[0], lat: f.geometry.coordinates[1] }));
+  return o => {
+    const n = norm(o.name);
+    return !!n && orte.some(t => (t.n.startsWith(n) || n.startsWith(t.n)) && abstandM(t, o) < 60);
+  };
+}
+/** Symbole eines Themas setzen – vorhandene bleiben stehen (kein Flackern), nur Neues kommt dazu, Altes geht. */
+function zeigeThema(t) {
+  if (!karte) return;
+  const alt = themaMarken[t] || new Map(), neu = new Map();
+  const doppelt = t === 'shops' ? tomtomHatOrt() : () => false;
+  const daten = themaRoute[t] && F && themaRoute[t].linie === F.linie ? vereineOrte(themaRoute[t].liste, themaDaten[t] || []) : themaDaten[t] || [];
+  for (const o of daten) {
+    if (doppelt(o)) continue;
+    let m = alt.get(o.id);
+    if (m && m.karte === karte && (t !== 'wetter' || m.ort.schluessel === wetterSchluessel(o))) { m.ort = o; alt.delete(o.id); neu.set(o.id, m); continue; }
+    const el = document.createElement('div');
+    if (t === 'wetter') {
+      el.className = 'wettermarke' + (o.glatt ? ' glatt' : '') + ((o.warnung || []).length ? ' warnung' : '');
+      el.innerHTML = `${wetterSvg(o)}<span>${o.temp}°</span>${(o.warnung || []).length ? '<b>!</b>' : ''}`;
+    }
+    else { el.className = 'themamarke ' + t; el.innerHTML = THEMEN[t].svg; }
+    el.addEventListener('click', ev => { ev.stopPropagation(); themaAntippen(t, m.ort); });
+    m = new maplibregl.Marker({ element: el }).setLngLat([o.lng, o.lat]).addTo(karte);
+    m.karte = karte;
+    m.ort = o;
+    if (t === 'laden') belegZeigen(m);
+    neu.set(o.id, m);
+  }
+  alt.forEach(m => m.remove());
+  themaMarken[t] = neu;
+  symboleSichtbar();
+  if (t === 'laden') belegungHolen();
+}
+const wetterSchluessel = o => `${o.temp}|${o.icon}|${o.glatt}|${(o.warnung || []).join('|')}`;
+function themaAntippen(t, o) {
+  if (t === 'wetter') { fahrtStatus(`${o.text}, ${o.temp} °C` + (o.glatt ? ' – risk of ice' : '') + ((o.warnung || []).length ? ' – warning: ' + (o.warnung || []).join(', ') : '')); return; }
+  // Umweg und Belegung hinten an den Namen (Pin-Box zeigt den Namen)
+  const extra = [];
+  if (o.umweg != null) extra.push(ue(`+${Math.max(0, Math.round(o.umweg / 60))} min detour`));
+  const c = o.beleg && belegCache.get(o.beleg);
+  if (c && c.gesamt) extra.push(ue(`${c.frei} of ${c.gesamt} free`));
+  zeigeOrtAufKarte({ name: o.name + (extra.length ? ' · ' + extra.join(' · ') : ''), adresse: o.adresse, lat: o.lat, lng: o.lng }, false);
+}
+
+/** Wetterpunkte: auf der Route alle 10 km ab der eigenen Position (höchstens 6) und das Ziel; ohne Route die Kartenmitte. */
+function wetterPunkte() {
+  if (F && F.linie && F.kum && F.gesamt > 0) {
+    const ab = F.fortschritt || 0, P = [];
+    for (let d = ab; d < F.gesamt && P.length < 6; d += WETTER_ABSTAND_M) {
+      const i = Math.max(0, F.kum.findIndex(k => k >= d));
+      P.push(F.linie[i]);
+    }
+    const z = F.linie[F.linie.length - 1];
+    if (!P.length || abstandM({ lat: P[P.length - 1][0], lng: P[P.length - 1][1] }, { lat: z[0], lng: z[1] }) > 3000) P.push(z);
+    return P.map(q => ({ lat: q[0], lng: q[1] }));
+  }
+  const c = karte.getCenter();
+  return [{ lat: c.lat, lng: c.lng }];
+}
+const wetterCache = new Map();      // gerundeter Ort → { zeit, o }
+async function wetterHolen() {
+  if (themaLaeuft.wetter) return;
+  const punkte = wetterPunkte(), jetzt = Date.now();
+  // ohne Route: erst neu, wenn die Karte über 10 km weiter ist
+  const alt = themaStand.wetter;
+  if (alt && alt.anzahl === punkte.length && punkte.length === 1 && abstandM(alt, punkte[0]) < WETTER_ABSTAND_M && jetzt - alt.zeit < WETTER_MS) return;
+  if (alt && alt.anzahl === punkte.length && punkte.length > 1 && alt.routeNr === F.ladeNr && jetzt - alt.zeit < WETTER_MS) return;
+  themaLaeuft.wetter = true;
+  themaStand.wetter = { ...punkte[0], anzahl: punkte.length, routeNr: F && F.ladeNr, zeit: jetzt };
+  const sprache = { de: 'de', ro: 'ro' }[einst.sprache] || 'en';
+  try {
+    const liste = [];
+    for (const p of punkte) {
+      const k = `${p.lat.toFixed(2)},${p.lng.toFixed(2)}`;
+      let c = wetterCache.get(k);
+      if (!c || jetzt - c.zeit > WETTER_MS) {
+        const d = await holeJson(`https://weather.hereapi.com/v3/report?products=observation,alerts&location=${k}&lang=${sprache}&apiKey=${encodeURIComponent(einst.hereKey)}`, 12000);
+        const pl = d.places || [], b = ((pl.find(p => p.observations) || {}).observations || [])[0];
+        if (!b) continue;
+        const temp = Math.round(b.temperature), nass = (b.rainFall > 0) || (b.snowFall > 0) || (+b.humidity >= 92);
+        const warnung = [...new Set(((pl.find(p => p.alerts) || {}).alerts || []).filter(warnungJetzt).map(w => w.description).filter(Boolean))];
+        c = { zeit: jetzt, o: { temp, text: b.description || b.skyDesc || '', icon: b.iconName || '', glatt: temp <= 2 && nass, warnung } };
+        wetterCache.set(k, c);
+      }
+      liste.push({ ...c.o, id: 'w:' + k, lat: p.lat, lng: p.lng });
+    }
+    if (!einst.themen.wetter) return;
+    themaDaten.wetter = liste;
+    zeigeThema('wetter');
+  } catch (e) {
+    if (e.code === 401 || e.code === 403) fahrtStatus('HERE not reachable – check the HERE key in Settings');
+  } finally { themaLaeuft.wetter = false; }
+}
+setInterval(() => { if (einst.themen.wetter && F && ansicht === 'fahrt') { themaStand.wetter = null; wetterHolen(); } }, WETTER_MS);
+/** Gilt eine HERE-Warnung jetzt oder in den nächsten zwölf Stunden? HERE nennt Tagesviertel (night, morning, afternoon,
+ *  evening) mit Wochentag; „night“ ist die Nacht NACH dem genannten Tag (Reihenfolge: night su, morning mo …). */
+function warnungJetzt(w) {
+  const TAGE = ['su', 'mo', 'tu', 'we', 'th', 'fr', 'sa'], VIERTEL = ['night', 'morning', 'afternoon', 'evening'];
+  const segs = new Set((w.timeSegments || []).map(s => s.weekday + ' ' + s.segment));
+  if (!segs.size) return true;
+  for (let h = 0; h <= 12; h += 6) {
+    const d = new Date(Date.now() + h * 3600000), std = d.getHours();
+    const v = std < 6 ? 0 : std < 12 ? 1 : std < 18 ? 2 : 3;
+    const tag = v === 0 ? (d.getDay() + 6) % 7 : d.getDay();
+    if (segs.has(TAGE[tag] + ' ' + VIERTEL[v])) return true;
+  }
+  return false;
+}
+/** Wettersymbol nach HERE-iconName (sunny, cloudy, rain, snow, fog, tstorm …). */
+function wetterSvg(o) {
+  const n = o.icon.toLowerCase(), nacht = n.startsWith('night');
+  const wolke = '<path d="M7 18 H17 a3.6 3.6 0 0 0 .3-7.2 a5.4 5.4 0 0 0-10.5 1.4 A2.9 2.9 0 0 0 7 18 Z" fill="#dfe7ea"/>';
+  if (/tstorm|thunder/.test(n)) return `<svg viewBox="0 0 24 24">${wolke}<path d="M12.5 15 L10 19.5 H12.5 L11.2 23 L15 18 H12.6 L13.8 15 Z" fill="#facc15"/></svg>`;
+  if (/snow|flurr|sleet|ice|freez/.test(n)) return `<svg viewBox="0 0 24 24">${wolke}<g fill="#9be7ff"><circle cx="9" cy="21" r="1.3"/><circle cx="13" cy="22" r="1.3"/><circle cx="16.5" cy="20.5" r="1.3"/></g></svg>`;
+  if (/rain|shower|drizzle/.test(n)) return `<svg viewBox="0 0 24 24">${wolke}<path d="M9 19.5 L8 22.5 M12.5 19.5 L11.5 22.5 M16 19.5 L15 22.5" stroke="#60a5fa" stroke-width="1.8" stroke-linecap="round"/></svg>`;
+  if (/fog|haze|mist|smok/.test(n)) return '<svg viewBox="0 0 24 24"><path d="M4 9 H20 M3 13 H21 M5 17 H19" stroke="#dfe7ea" stroke-width="2.2" stroke-linecap="round"/></svg>';
+  if (/cloud|overcast/.test(n) && !/mostly_clear|mostly_sunny|partly/.test(n)) return `<svg viewBox="0 0 24 24">${wolke}</svg>`;
+  const himmel = nacht ? '<path d="M14.5 4 a7 7 0 1 0 5.5 11 a5.6 5.6 0 0 1-5.5-11 Z" fill="#fde68a"/>'
+    : '<circle cx="12" cy="12" r="4.6" fill="#facc15"/><path d="M12 2.5 V5 M12 19 V21.5 M2.5 12 H5 M19 12 H21.5 M5.3 5.3 L7 7 M17 17 L18.7 18.7 M5.3 18.7 L7 17 M17 7 L18.7 5.3" stroke="#facc15" stroke-width="1.8" stroke-linecap="round"/>';
+  return `<svg viewBox="0 0 24 24">${himmel}${/partly|mostly_cloudy/.test(n) ? '<path d="M9 20 H18 a3 3 0 0 0 .2-6 a4.4 4.4 0 0 0-8.6 1.2 A2.4 2.4 0 0 0 9 20 Z" fill="#dfe7ea"/>' : ''}</svg>`;
+}
+/** Neue Karte (hell/dunkel) oder neue Strecke: Symbole neu setzen bzw. Wetter für die neue Strecke holen. */
+function themenNeuAufKarte() {
+  hakenKarte = null;
+  for (const t of THEMEN_REIHE) { (themaMarken[t] || new Map()).forEach(m => m.remove()); themaMarken[t] = new Map(); if (einst.themen[t]) zeigeThema(t); }
+  karteHaken();
 }
 
 /** Anteil der Linie (0…1) bei d Metern – in Karten-Einheiten, damit er exakt zur Zeichnung passt. */
@@ -2815,7 +3238,10 @@ async function sichereLinie(route) {
     if (route.linie[i] && route.linie[i].length >= 2) continue;
     let j = i;
     while (j + 1 < route.linie.length && !route.linie[j + 1]) j++;
-    const e = await tomtom(P.slice(i, j + 2), false, { hereSperren: false });
+    // aktuelle Punkte lesen: kommt währenddessen ein Anker dazu, ist P schon veraltet (sonst Route aus 1 Punkt → HTTP 400)
+    const teil = route.punkte.slice(i, j + 2);
+    if (teil.length < 2) break;
+    const e = await tomtom(teil, false, { hereSperren: false });
     rundeLinie(e.legs).forEach((leg, k) => { route.linie[i + k] = leg; });
     i = j;
   }
@@ -3155,6 +3581,8 @@ async function ladeGrundroute(fahrt, ungefaehr = false) {
     if (F !== fahrt || fahrt.ladeNr !== nr) return;   // inzwischen beendet oder neuer angefragt
     if (fahrt.versuche) { fahrt.versuche = 0; fahrtStatus(''); }
     uebernehmeGrundroute(e);
+    hereTempo(fahrt);
+    themenEntlangRoute();
     zeigePlan();
     zeigeEta(e);
     hereNeueStrecke();
@@ -3373,7 +3801,7 @@ function fangeAufLinie(G, x, y, richtung, tempo) {
 // sondern beim ersten frischen, brauchbaren GPS-Signal direkt neu auf die Linie setzen (ohne Gleiten, ohne „Off route“).
 const NEU_EINORDNEN_MS = 25000;
 let wiederZeit = Date.now();
-window.weaselPause = () => { finger.clear(); if (F) F.pauseSeit = Date.now(); speichere('ansicht', ansicht); };
+window.weaselPause = () => { finger.clear(); if (F) F.pauseSeit = Date.now(); speichere('ansicht', ansicht); speichere('pauseZeit', Date.now()); };
 window.weaselWieder = () => {
   wiederZeit = Date.now();
   if (!F || !F.pauseSeit) return;
@@ -3524,7 +3952,51 @@ setInterval(() => {
   if (Date.now() - Math.max(letzteGpsZeit, wiederZeit) > 8000) fahrtStatus(KEIN_GPS);
 }, 2000);
 
-/** Erlaubte Höchstgeschwindigkeit (km/h) an der aktuellen Stelle von G laut TomTom; null, wenn unbekannt. */
+/**
+ * Tempolimits von HERE für genau die aktuelle Linie (Routing v8 „import“): HERE ist in Iași aktueller (30er-Zonen, die
+ * TomTom noch mit 50 führt). HERE hat Vorrang, TomTom füllt nur die Lücken. Ohne HERE oder bei Fehler bleibt TomTom.
+ */
+async function hereTempo(fahrt) {
+  if (!hereAn() || !fahrt.linie || fahrt.linie.length < 2) return;
+  const linie = fahrt.linie, tomtomTempo = fahrt.tempo || [];
+  // HERE nimmt lange Spuren an, aber nicht beliebig: Punkte unter 10 m Abstand weglassen, höchstens ~4000
+  const spur = [linie[0]];
+  const schritt = Math.max(10, fahrt.gesamt / 4000);
+  for (let i = 1, letzt = 0; i < linie.length; i++) {
+    if (fahrt.kum[i] - fahrt.kum[letzt] >= schritt || i === linie.length - 1) { spur.push(linie[i]); letzt = i; }
+  }
+  let d;
+  try {
+    d = await holeJson(`https://router.hereapi.com/v8/import?transportMode=car&return=polyline&spans=speedLimit,length` +
+      `&apiKey=${encodeURIComponent(einst.hereKey)}`, 15000, { trace: spur.map(([lat, lng]) => ({ lat, lng })) });
+  } catch (_) { return; }
+  if (F !== fahrt || fahrt.linie !== linie || !d.routes || !d.routes[0]) return;   // inzwischen neue Strecke
+  const roh = []; let m = 0;
+  for (const sec of d.routes[0].sections || []) for (const sp of sec.spans || []) {
+    const len = sp.length || 0;
+    if (sp.speedLimit > 0) roh.push({ von: m, bis: m + len, kmh: Math.round(sp.speedLimit * 3.6 / 5) * 5 });
+    m += len;
+  }
+  if (!roh.length || !m) return;
+  // HERE misst in echten Metern auf seiner Linie, wir in Linien-Einheiten: auf unsere Gesamtlänge strecken
+  const f = fahrt.gesamt / m;
+  const here = [];
+  for (const t of roh) {
+    const s = { von: t.von * f, bis: t.bis * f, kmh: t.kmh }, l = here[here.length - 1];
+    if (l && l.kmh === s.kmh && Math.abs(l.bis - s.von) < 1) l.bis = s.bis; else here.push(s);
+  }
+  // Lücken (HERE ohne Angabe) mit TomTom füllen
+  const neu = [...here];
+  for (const t of tomtomTempo) {
+    let stuecke = [[t.von, t.bis]];
+    for (const h of here) stuecke = stuecke.flatMap(([a, b]) => (h.bis <= a || h.von >= b) ? [[a, b]] : [[a, h.von], [h.bis, b]].filter(([x, y]) => y - x > 5));
+    for (const [a, b] of stuecke) neu.push({ von: a, bis: b, kmh: t.kmh });
+  }
+  neu.sort((a, b) => a.von - b.von);
+  fahrt.tempo = neu;
+}
+
+/** Erlaubte Höchstgeschwindigkeit (km/h) an der aktuellen Stelle von G (HERE, sonst TomTom); null, wenn unbekannt. */
 function tempoBei(G) {
   if (!G || !G.tempo) return null;
   const off = G.fortschritt + 5;   // ein paar Meter voraus: neues Schild gilt ab der Schildstelle
