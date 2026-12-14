@@ -8,12 +8,13 @@ Android route planner for **fixed routes**: plan a route once, save its exact li
 - Road closures, accidents and roadworks appear on the map; closed streets ahead are bypassed for that drive only. Symbols thin out as you zoom out, so the streets stay readable.
 - Map layers you switch on with one tap: fuel stations and EV chargers (with live charger availability and the detour time for stops along your route), parking, shops, and road weather with ice risk and weather warnings.
 - Optional HERE traffic data fills gaps in TomTom's traffic picture and supplies more up-to-date speed limits.
+- Time stamps: Weasel times each stretch between two stops by itself and averages it with the estimate – shown only for departures in the same quarter of an hour. Stored on your phone only, can be switched off.
 - 2D/3D driving view, light and dark map, English, German and Romanian.
 - Works with your own free TomTom API key (and optionally a free HERE key), entered in the app.
 
 | | | | |
 |---|---|---|---|
-| ![Home screen](bilder/beispiel-1.jpg) | ![Driving view](bilder/beispiel-2.jpg) | ![Map layers: fuel, EV chargers, weather](bilder/beispiel-3.jpg) | ![Dark mode](bilder/beispiel-4.jpg) |
+| ![Home screen](bilder/beispiel-1.jpg) | ![Driving view](bilder/beispiel-2.jpg) | ![Map layers: fuel, EV chargers, weather](bilder/beispiel-3.jpg) | ![Dark map with a new time stamp](bilder/beispiel-4.jpg) |
 
 The screenshots use an invented example route in Vienna.
 

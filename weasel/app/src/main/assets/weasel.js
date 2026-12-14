@@ -28,7 +28,7 @@ const ANSAGE_FERN_M = 300;
 const ANSAGE_NAH_M = 60;
 const IASI = { lat: 47.1585, lng: 27.6014 };
 
-let einst = Object.assign({ key: '', ton: true, verkehrkarte: true, sprache: 'en', marker: 'dreieck', dunkel: false, namen: true },
+let einst = Object.assign({ key: '', ton: true, verkehrkarte: true, sprache: 'en', marker: 'dreieck', dunkel: false, stempel: true },
   lade('einstellungen', {}));
 delete einst.pc; delete einst.kacheln;          // PC-Abgleich und Kachel-Schalter gibt es nicht mehr
 setzeSprache(einst.sprache);
@@ -182,6 +182,10 @@ function leseRoute(r) {
     zeit: r.summary.travelTimeInSeconds,
     verz: r.summary.trafficDelayInSeconds || 0,
     laenge: r.summary.lengthInMeters,
+    // [Anteil der Länge, Anteil der Zeit] an jeder Abbiegung (nur mit Anweisungen)
+    profil: r.guidance && r.summary.lengthInMeters > 0 && r.summary.travelTimeInSeconds > 0 ? (r.guidance.instructions || [])
+      .filter(i => i.travelTimeInSeconds != null && i.routeOffsetInMeters != null)
+      .map(i => [i.routeOffsetInMeters / r.summary.lengthInMeters, i.travelTimeInSeconds / r.summary.travelTimeInSeconds]) : null,
     stau: (r.sections || []).filter(s => s.sectionType === 'TRAFFIC')
       .map(s => ({ von: s.startPointIndex, bis: s.endPointIndex, grad: s.magnitudeOfDelay || 0, verz: s.delayInSeconds || 0 })),
     tempo: (r.sections || []).filter(s => s.sectionType === 'SPEED_LIMIT' && s.maxSpeedLimitInKmh > 0)
@@ -415,6 +419,7 @@ function zeigeStart() {
   $('#herekey').value = einst.hereKey || '';
   $('#ton').checked = einst.ton;
   $('#verkehrkarte').checked = einst.verkehrkarte;
+  $('#stempelan').checked = !!einst.stempel;
   $('#marker').value = einst.marker;
   $('#sprache').value = einst.sprache || 'en';
   berechneVorab();
@@ -469,14 +474,15 @@ async function berechneVorab(erzwingen = false) {
   vorabLaeuft = true;
   vorabStand = Date.now();
   const auftraege = [
-    ...routen.map(r => ({ k: 'r:' + r.id, punkte: r.punkte, linie: linieGueltig(r) ? r.linie.flat() : null })),
+    ...routen.map(r => ({ k: 'r:' + r.id, r, punkte: r.punkte, linie: linieGueltig(r) ? r.linie.flat() : null })),
     ...(letztePos ? favoriten.map(f => ({ k: 'f:' + f.id, punkte: [letztePos, f] })) : []),
   ];
   for (const a of auftraege) {
     if (ansicht !== 'home') break;
     try {
-      const e = await tomtom(a.punkte, false, a.linie ? { linie: a.linie } : {});
-      vorab[a.k] = { zeit: e.zeit, laenge: e.laenge, ungefaehr: a.k.startsWith('f:') && posUngefaehr };
+      // Routen mit Anweisungen: deren Zwischenzeiten verteilen die Fahrzeit auf die Stücke zwischen den Stopps
+      const e = await tomtom(a.punkte, !!a.r && stempelAn(), a.linie ? { linie: a.linie } : {});
+      vorab[a.k] = { zeit: e.zeit + (a.r ? stempelZuschlagRoute(a.r, e) : 0), laenge: e.laenge, ungefaehr: a.k.startsWith('f:') && posUngefaehr };
       setzeKachelInfo(a.k, kachelInfo(a.k, ''));
     } catch { /* Kachel behält bisherige Info */ }
     await new Promise(r => setTimeout(r, 350));
@@ -1982,6 +1988,9 @@ async function umleitenUmSperren() {
   fahrt.umleitungAlt = fahrt.umleitungAlt || {};
   umleitenLaeuft = true;
   let neu = false, umgeleitet = false;
+  // Punkte während einer Abfrage geändert (Stopp gesetzt, verschoben …): Nummern passen nicht mehr → abbrechen, gleich neu
+  const stand = JSON.stringify(P.map(p => [p.lat, p.lng]));
+  const geaendert = () => F !== fahrt || fahrt.route !== r || !linieGueltig(r) || JSON.stringify(r.punkte.map(p => [p.lat, p.lng])) !== stand;
   try {
     for (let i = 0; i < r.linie.length; i++) {
       const schl = `${P[i].lat},${P[i].lng}>${P[i + 1].lat},${P[i + 1].lng}`;
@@ -1994,8 +2003,9 @@ async function umleitenUmSperren() {
       }
       if (fahrt.umleitungAlt[schl] && !hereSperren.some(m => legTrifft(r.linie[i], m))) continue;      // schon umgeleitet
       let leg;
-      try { leg = rundeLinie((await tomtom([P[i], P[i + 1]], false)).legs)[0]; } catch { continue; }
-      if (F !== fahrt || hereSperren.some(m => legTrifft(leg, m))) continue;   // kein Weg drumherum: nur die Warnung
+      try { leg = rundeLinie((await tomtom([P[i], P[i + 1]], false)).legs)[0]; } catch { if (geaendert()) break; continue; }
+      if (geaendert()) break;
+      if (hereSperren.some(m => legTrifft(leg, m))) continue;   // kein Weg drumherum: nur die Warnung
       r.linie = r.linie.slice();
       r.linie[i] = leg;
       fahrt.umleitungAlt[schl] = orig;
@@ -2004,6 +2014,7 @@ async function umleitenUmSperren() {
       for (const m of trifft) if (!fahrt.umleitungGesagt.has(m.id)) { fahrt.umleitungGesagt.add(m.id); umgeleitet = true; }
     }
   } finally { umleitenLaeuft = false; }
+  if (F === fahrt && geaendert()) { setTimeout(() => { if (F === fahrt) umleitenUmSperren(); }, 4000); return; }
   if (!neu || F !== fahrt) return;
   fahrt.umleitZeiten.push(Date.now());
   if (umgeleitet) { sprich('Road closed ahead. Rerouting.'); fahrtStatus('Road closed – detour for this drive'); trifftGesagt(fahrt); }
@@ -2864,7 +2875,7 @@ function starteZug(ev, was) {
       else {
         const dz = Math.round((e.zeit - basis.zeit) / 60);
         const diff = dz === 0 ? ' (±0)' : ` (${dz > 0 ? '+' : '−'}${Math.abs(dz)} min)`;
-        Z.text(`${km(F.gesamt + e.laenge - basis.laenge)} · ${dauer((F.zeit || 0) + e.zeit - basis.zeit)}${diff}`);
+        Z.text(`${km(F.gesamt + e.laenge - basis.laenge)} · ${dauer((F.zeit || 0) + (F.stempelPlus || 0) + e.zeit - basis.zeit)}${diff}`);
       }
     } catch { /* Vorschau ist nur eine Hilfe */ }
     finally { vorschauLaeuft = false; if (vorschauWunsch) vorschau(); }
@@ -3188,7 +3199,7 @@ function merkeErledigte() {
     if (abstandM(F.pos, p) <= 60) p.nah = true;
     if (F.punktOff[i] >= F.fortschritt - 25) break;       // der nächste offene Punkt: weiter vorn nichts prüfen
     p.dahinter = (p.dahinter || 0) + 1;
-    if (p.nah || p.dahinter >= 15) p.erledigt = true; else break;
+    if (p.nah || p.dahinter >= 15) { p.erledigt = true; stempelAusgelassen(p); } else break;
   }
 }
 
@@ -3499,6 +3510,7 @@ function beginne(route) {
         angesagt: new Set(), pos: posUngefaehr ? null : letztePos, ziel: false, timer: [], rueckwegZeit: 0,
         startZeit: Date.now() };
   hereAngesagt = new Set();
+  beginneStempel();
   zeigePlan();
   richtungGlatt = null;
   if (route.leer) {
@@ -3605,6 +3617,8 @@ function uebernehmeGrundroute(e) {
   F.punktRef = F.route.punkte;         // punktOff gehört zu genau dieser Punktliste
 
   F.zeit = e.zeit;
+  F.profil = e.profil || null;
+  F.etaOff = 0; F.eta = null;          // gehörte zur alten Linie; die neue Zeit folgt gleich
   abgefahren = 0;
   maleAbgefahren(true);
   if (F.pos) { zeigeIch(F.pos.lat, F.pos.lng, -1); folgeKamera(); }
@@ -3619,7 +3633,10 @@ function abschnittEnden(j) {
 function zeigeEta(e, frisch = true) {
   if (frisch) { F.etaStand = new Date(); F.eta = e; F.etaOff = F.fortschritt || 0; }
   const mh = zeitMitHere(e);                 // TomTom, wo HERE live misst mit HERE gemischt
-  const zeit = Math.max(0, mh.zeit);
+  // Stücke mit Zeitstempeln: Mittelwert aus Schätzung und gefahrenen Zeiten
+  const zuschlag = stempelZuschlag();
+  F.stempelPlus = zuschlag.get(F.route.punkte.length - 1) || 0;
+  const zeit = Math.max(0, mh.zeit + F.stempelPlus);
   const basis = e.zeit === 0 ? Date.now() : F.etaStand.getTime();
   const plus = s => s >= 60 ? `<span class="stau">+${dauer(s)}</span>` : '';
   // kompakt: nur das Ziel, wie früher
@@ -3630,8 +3647,11 @@ function zeigeEta(e, frisch = true) {
   // ausgeklappt (Tipp auf den Kasten): Tabelle – Ziel, dann alle Stopps voraus, je Name, Ankunft, Dauer, km, Stau
   const spalten = [{ ...zielInfo(), zeit, laenge: e.laenge, verz: mh.verz, ziel: true }];
   for (const st of stoppsVoraus()) {
-    const t = teilBis(e, F.punktOff[st.i] - (F.etaOff || 0), zeit);
-    if (t) spalten.push({ ...st, ...t });
+    const t = teilBis(e, F.punktOff[st.i] - (F.etaOff || 0), mh.zeit);
+    if (!t) continue;
+    if (F.profil) t.zeit = mh.zeit * restAnteil(F.punktOff[st.i]);      // genauer als gleichmäßig nach der Strecke
+    t.zeit = Math.max(0, Math.min(zeit, t.zeit + (zuschlag.get(st.i) || 0)));
+    spalten.push({ ...st, ...t });
   }
   F.stoppGezeigt = spalten.length > 1 ? spalten[1].i : -1;
   const tab = $('#etatab'), links = tab.scrollLeft;
@@ -3741,7 +3761,7 @@ async function aktualisiereEta() {
     if (F !== fahrt) return;
     zeigeEta(e);
     zeichneStau(e.linie, e.stau, startOff);
-    if (F.pos) fahrtStatus('');
+    if (F.pos && !/^Time stamp/.test(fahrtStatusEn)) fahrtStatus('');
   } catch (err) {
     if (F === fahrt) fahrtStatus(`No connection – ETA from ${F.etaStand ? uhr(F.etaStand) : '–'}`);
   } finally {
@@ -3824,6 +3844,7 @@ window.weaselPosition = (lat, lng, gen, richtung, tempo, quelle = 'gps', alter =
   tempoGlatt = tempoGlatt * 0.75 + Math.max(0, tempo || 0) * 0.25;   // Tempo für den automatischen Zoom
   const roh = () => zeigeIch(lat, lng, -1);   // Richtung: die geglättete aus guten Messungen
   if (!F.linie) { roh(); folgeKamera(); return; }
+  stempelSignal(F.pos, gen, tempo);
 
   const [x, y] = xy(lat, lng);
   const letzter = F.xy.length - 1;
@@ -4155,6 +4176,7 @@ function beendeFahrt() {
   if (F) F.timer.forEach(t => { clearInterval(t); clearTimeout(t); });
   F = null;
   speichere('aktiveFahrt', null);
+  setzeStempelFahrt(null);
   hereStoerungen = []; hereSperren = []; zeigeStoerungen();
   $('#kartensuche').hidden = true;
   planAn = false;
@@ -4168,6 +4190,7 @@ function zurFahrt() {
   if (F) { zeigeFahrt(); return; }
   const a = lade('aktiveFahrt', null);
   if (!a) { zeigeStart(); return; }
+  stempelWeiter = true;                // App neu geöffnet: das angefangene Stück weiter messen
   if (a.typ === 'entwurf' && a.punkte && a.punkte.length >= 2) {
     planAn = true;
     beginne({ id: null, name: a.name, stationen: a.stationen, punkte: a.punkte, linie: a.linie || null, nichtFragen: !!a.nichtFragen });
@@ -4180,6 +4203,256 @@ function zurFahrt() {
     fahreZu(a);
   }
 }
+
+// ------------------------------------------------------------ Zeitstempel (Runde 77)
+// Gemessene Fahrzeiten zwischen zwei ausdrücklich gesetzten Punkten (Start, Stopp, Ziel – keine Anker, nicht die eigene
+// Position). Läuft von selbst: Wer an einem Punkt war (≤ 100 m) und den nächsten erreicht (≤ 100 m), bekommt für dieses
+// Stück einen Stempel. Welche Straßen dazwischen gefahren wurden, ist egal. Angezeigte Zeiten für ein Stück mit Stempeln
+// sind der Mittelwert aus der aktuellen Schätzung und den Stempeln – in jeder Route, in der das Stück vorkommt. Es zählen
+// nur Stempel aus derselben Viertelstunde (Uhrzeit der Abfahrt am Anfang des Stücks); sonst bleibt es bei der Schätzung.
+
+const STEMPEL_M = 100;               // so nah am Punkt gilt er als erreicht (man parkt selten genau davor)
+const STEMPEL_LUECKE_MS = 120000;    // so lange ohne GPS: Abfahrt bzw. Ankunft in der Lücke ist unbekannt
+const STEMPEL_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.6" fill="none" stroke="currentColor" stroke-width="2.2"/>' +
+  '<path d="M12 7 V12.3 L15.6 14.4" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+// [{ von: {lat,lng}, nach: {lat,lng}, werte: [{ s: gefahrene Sekunden, p: Schätzung bei der Abfahrt, t: Ankunft }] }]
+let stempel = lade('stempel', null) || [];
+// laufendes Stück: { von, nach, ab: Abfahrt, weg: Umkreis verlassen, innen: zuletzt im Umkreis, fix: letztes GPS, prognose }
+let T = null, stempelWeiter = false, stempelGemerkt = 0, stempelPulsBis = 0;
+const stempelAn = () => !!einst.stempel;
+const gleicherOrt = (a, b) => abstandM(a, b) <= STEMPEL_M;
+
+/** Gespeicherte Stempel für ein Stück (Richtung zählt); bei mehreren passenden das nächstgelegene. */
+function stempelFuer(von, nach) {
+  let best = null, bestD = Infinity;
+  for (const x of stempel) {
+    if (!x.werte.length || !gleicherOrt(x.von, von) || !gleicherOrt(x.nach, nach)) continue;
+    const d = abstandM(x.von, von) + abstandM(x.nach, nach);
+    if (d < bestD) { best = x; bestD = d; }
+  }
+  return best;
+}
+/** Viertelstunde des Tages (0–95) zu einem Zeitpunkt in ms. */
+const viertel = ms => { const d = new Date(ms); return d.getHours() * 4 + Math.floor(d.getMinutes() / 15); };
+/** Um wie viele Sekunden der Mittelwert aus Schätzung und Stempeln von der Schätzung abweicht. abfahrt = wann (ms) das
+ *  Stück beginnt: nur Stempel, deren Abfahrt in derselben Viertelstunde lag, zählen. */
+function stempelAbweichung(von, nach, schaetzung, abfahrt) {
+  const x = stempelFuer(von, nach), v = viertel(abfahrt);
+  const werte = x ? x.werte.filter(w => viertel(w.t - w.s * 1000) === v) : [];
+  return werte.length ? (schaetzung + werte.reduce((a, w) => a + w.s, 0)) / (werte.length + 1) - schaetzung : 0;
+}
+/** Zeitprofil einer Strecke: Anteil der Fahrzeit (0–1) bis zum Anteil x der Länge; ohne Zwischenzeiten gleichmäßig. */
+function profilBei(profil, x) {
+  x = Math.max(0, Math.min(1, x));
+  if (!profil || profil.length < 2) return x;
+  let i = 1;
+  while (i < profil.length - 1 && profil[i][0] < x) i++;
+  const [x0, z0] = profil[i - 1], [x1, z1] = profil[i];
+  return x1 > x0 ? z0 + (z1 - z0) * (x - x0) / (x1 - x0) : z1;
+}
+/** Anteil der Restzeit e (gerechnet ab F.etaOff) bis zur Stelle off der Linie. */
+function restAnteil(off) {
+  const a = profilBei(F.profil, (F.etaOff || 0) / F.gesamt);
+  return a >= 1 ? 1 : Math.max(0, Math.min(1, (profilBei(F.profil, off / F.gesamt) - a) / (1 - a)));
+}
+
+/** Ausdrücklich gesetzte Punkte der laufenden Fahrt, der Reihe nach. Bei freier Fahrt ist Punkt 0 nur die Position. */
+function stempelPunkte() {
+  const r = F.route, P = r.punkte || [], n = P.length, aus = [];
+  if (n < 2 || r.leer) return aus;
+  const offs = F.punktOff && F.punktRef === P ? F.punktOff : [];
+  for (let i = 0; i < n; i++) {
+    if (i === 0 ? r.frei : i < n - 1 && !istStopp(i)) continue;
+    aus.push({ i, p: P[i], lat: P[i].lat, lng: P[i].lng, off: i === n - 1 && offs.length ? F.gesamt : offs[i] });
+  }
+  return aus;
+}
+/** Die Punkte, die nach dem zuletzt erreichten noch kommen. */
+function stempelVoraus() {
+  const L = stempelPunkte();
+  if (F.route.frei) return L.filter(q => !q.p.erledigt && !q.p.stempelDa);
+  if (!T) return L.slice(1);
+  let k = L.findIndex(q => q.i === T.von.i && gleicherOrt(q, T.von));
+  if (k < 0) k = L.findIndex(q => gleicherOrt(q, T.von));          // Punkte dazugekommen oder entfernt: Nummer verschoben
+  return L.slice(k + 1);
+}
+/** Geschätzte Sekunden von Punkt a (null = ab der letzten Abfrage) bis b; null, solange keine Zeit vorliegt. */
+function stempelSchaetzung(a, b) {
+  if (!F.eta || F.ziel || b.off == null || !(F.gesamt > 0)) return null;
+  const ab = F.etaOff || 0, zeit = zeitMitHere(F.eta).zeit;
+  const aOff = a && a.off != null ? a.off : ab;
+  const s = zeit * Math.max(0, restAnteil(b.off) - restAnteil(Math.max(aOff, ab)));
+  // die Abfrage begann schon hinter a: auf das ganze Stück hochrechnen
+  if (aOff >= ab) return s;
+  const ganz = profilBei(F.profil, b.off / F.gesamt) - profilBei(F.profil, aOff / F.gesamt);
+  const rest = profilBei(F.profil, b.off / F.gesamt) - profilBei(F.profil, ab / F.gesamt);
+  return rest > 0.001 ? s * ganz / rest : null;
+}
+/** Zuschlag (Sekunden) bis zu jedem Punkt voraus, aus den Stempeln aller Stücke davor: Map Punktnummer → Sekunden.
+ *  Vom gerade gefahrenen Stück zählt nur der Teil, der noch vor uns liegt. */
+function stempelZuschlag() {
+  const aus = new Map();
+  if (!F || F.ziel || !stempelAn() || !stempel.length || !F.punktOff || F.punktRef !== F.route.punkte) return aus;
+  const L = stempelPunkte(), hier = F.fortschritt || 0, ab = F.etaOff || 0;
+  let uhrzeit = Date.now();            // voraussichtliche Abfahrt am Anfang des jeweiligen Stücks
+  let summe = 0, a = T ? { ...T.von, off: undefined } : null;
+  if (!F.route.frei) {
+    const davor = L.filter(q => q.off <= hier + 25 && q.off < F.gesamt);
+    const von = T && L.find(q => q.i === T.von.i && gleicherOrt(q, T.von));
+    a = von || davor[davor.length - 1] || L[0];
+  }
+  for (const q of L) {
+    if (a && q.i === a.i && gleicherOrt(q, a)) continue;
+    if (!F.route.frei && a && a.off != null && q.off <= a.off) continue;
+    if (q.off <= hier && q.off < F.gesamt) continue;
+    const rest = stempelSchaetzung({ off: Math.max((a && a.off) ?? ab, ab) }, q) || 0;
+    let plus = 0;
+    if (a) {
+      const laeuft = !!(T && T.weg && T.nach && gleicherOrt(a, T.von) && gleicherOrt(q, T.nach));
+      const ganz = laeuft && T.prognose ? T.prognose : stempelSchaetzung(a, q);
+      // unterwegs gilt die Viertelstunde der wirklichen Abfahrt weiter
+      if (ganz > 0) plus = stempelAbweichung(a, q, ganz, laeuft ? T.ab : uhrzeit) * Math.min(1, rest / ganz);
+    }
+    summe += plus;
+    uhrzeit += (rest + plus) * 1000;
+    aus.set(q.i, summe);
+    a = q;
+  }
+  return aus;
+}
+/** Zuschlag für eine gespeicherte Route auf Home (ganze Strecke ab ihrem Start). e = Antwort von TomTom. */
+function stempelZuschlagRoute(r, e) {
+  if (!stempelAn() || !stempel.length) return 0;
+  const fl = flacheAus(r.stationen), P = r.punkte, n = P.length;
+  if (fl.length !== n || !linieGueltig(r)) return 0;
+  const kum = [0];
+  for (const leg of r.linie) {
+    let m = 0;
+    for (let i = 1; i < leg.length; i++) m += abstandM({ lat: leg[i - 1][0], lng: leg[i - 1][1] }, { lat: leg[i][0], lng: leg[i][1] });
+    kum.push(kum[kum.length - 1] + m);
+  }
+  let summe = 0, a = 0, uhrzeit = Date.now();      // als führe man jetzt los
+  for (let i = 1; i < n; i++) {
+    if (i < n - 1 && (fl[i].form != null || fl[i].bau != null)) continue;
+    const s = e.zeit * (profilBei(e.profil, kum[i] / kum[n - 1]) - profilBei(e.profil, kum[a] / kum[n - 1]));
+    const plus = s > 0 ? stempelAbweichung(P[a], P[i], s, uhrzeit) : 0;
+    summe += plus;
+    uhrzeit += (s + plus) * 1000;
+    a = i;
+  }
+  return summe;
+}
+
+function merkeStempelFahrt(sofort = false) {
+  if (!sofort && Date.now() - stempelGemerkt < 10000) return;
+  stempelGemerkt = Date.now();
+  speichere('stempelFahrt', T);
+}
+function setzeStempelFahrt(t) { T = t; merkeStempelFahrt(true); zeigeStempel(); }
+/** Neue Fahrt: nur nach einem Neustart der App läuft das gemerkte Stück weiter. */
+function beginneStempel() {
+  const alt = stempelWeiter && stempelAn() ? lade('stempelFahrt', null) : null;
+  stempelWeiter = false;
+  stempelPulsBis = 0;
+  setzeStempelFahrt(alt && alt.von ? { ...alt, geladen: true } : null);
+}
+const stempelOrt = q => ({ i: q.i, lat: q.lat, lng: q.lng });
+/** Punkt erreicht: ab hier beginnt das nächste Stück. */
+function stempelAb(q, jetzt) {
+  if (F.route.frei) q.p.stempelDa = true;
+  setzeStempelFahrt({ von: stempelOrt(q), nach: null, ab: jetzt, weg: false, innen: jetzt, fix: jetzt, prognose: null });
+}
+/** Jedes echte GPS-Signal während der Fahrt. */
+function stempelSignal(pos, gen, tempo) {
+  if (!stempelAn() || !F || !F.linie || F.route.leer || gen > 60) return;
+  const jetzt = Date.now(), luecke = T ? jetzt - T.fix > STEMPEL_LUECKE_MS : false;
+  let voraus = stempelVoraus();
+  // nach einem Neustart der App passt die Fahrt nicht mehr (Zwischenstopp verloren): lieber kein Stempel
+  if (T && T.geladen) {
+    if (T.nach && !(voraus[0] && gleicherOrt(voraus[0], T.nach))) { setzeStempelFahrt(null); voraus = stempelVoraus(); }
+    else delete T.geladen;
+  }
+  const hier = F.fortschritt || 0;
+
+  // nächsten Punkt erreicht? Nah dran UND auf der Strecke so weit (sonst zählte bei Rundfahrten schon der Start als Ziel)
+  let vorher = T ? (stempelPunkte().find(q => q.i === T.von.i && gleicherOrt(q, T.von)) || {}).off || 0 : 0;
+  for (let k = 0; k < voraus.length; k++) {
+    const q = voraus[k];
+    if (abstandM(pos, q) <= STEMPEL_M) {
+      const mitte = q.off == null ? Infinity : (vorher + q.off) / 2;
+      const lange = k === 0 && T && T.weg && T.prognose && jetzt - T.ab > T.prognose * 400;       // 40 % der Zeit
+      if (hier >= Math.max(q.off == null ? Infinity : q.off - 400, mitte) || ((F.abseits || q.off == null) && (hier >= mitte || lange))) {
+        // ausgelassener Stopp (k > 0) oder Ankunft in einer GPS-Lücke: kein Stempel, aber das nächste Stück zählt wieder
+        if (k === 0 && T && T.weg && !luecke) setzeStempel(T, q, jetzt);
+        stempelAb(q, jetzt);
+        if (F.eta) zeigeEta(F.eta, false);
+        return;
+      }
+    }
+    if (q.off != null) vorher = q.off;
+  }
+
+  if (!T) {                          // feste Route: am gesetzten Start (freie Fahrt beginnt nur an der eigenen Position)
+    const s = !F.route.frei && stempelPunkte()[0];
+    if (s && abstandM(pos, s) <= STEMPEL_M && hier < 400) stempelAb(s, jetzt);
+    return;
+  }
+  const naechst = voraus[0];
+  if (gleicherOrt(pos, T.von)) {
+    // Abfahrt = zuletzt hier gestanden; ohne Halt = Ankunft. Ein Aufenthalt zählt so nicht zur Fahrzeit.
+    if (tempo < 1 || (luecke && !T.weg)) { T.ab = jetzt; T.weg = false; T.prognose = null; }
+    T.innen = jetzt;
+  } else if (!T.weg) {
+    if (jetzt - T.innen > STEMPEL_LUECKE_MS) { setzeStempelFahrt(null); return; }      // wann ging es los? unbekannt
+    T.weg = true;
+  }
+  T.fix = jetzt;
+  if (naechst) {
+    const neu = !T.nach || !gleicherOrt(T.nach, naechst);
+    if (!T.weg) T.prognose = stempelSchaetzung(stempelPunkte().find(q => q.i === T.von.i && gleicherOrt(q, T.von)) || null, naechst);
+    else if (neu || T.prognose == null) {                        // Ziel unterwegs geändert: bisherige Zeit + Schätzung ab hier
+      const rest = stempelSchaetzung({ off: hier }, naechst);
+      T.prognose = rest == null ? null : rest + (jetzt - T.ab) / 1000;
+    }
+    if (neu) { T.nach = stempelOrt(naechst); merkeStempelFahrt(true); }
+  }
+  merkeStempelFahrt();
+  zeigeStempel();
+}
+/** Freie Fahrt: ein Stopp wurde umfahren – das Stück bis zum übernächsten Punkt ist dann kein direktes mehr. */
+function stempelAusgelassen(p) { if (T && p.stop && !p.stempelDa) setzeStempelFahrt(null); }
+
+/** Stempel setzen: gefahrene Zeit merken, Uhr pulsieren lassen, Ergebnis nennen. */
+function setzeStempel(t, q, jetzt) {
+  const s = Math.round((jetzt - t.ab) / 1000), p = t.prognose ? Math.round(t.prognose) : null;
+  // unbrauchbar: praktisch keine Fahrt, oder unterwegs stundenlang gestanden
+  if (s < 30 || s > (p ? 3 * p + 3600 : 12 * 3600)) return;
+  let x = stempelFuer(t.von, q);
+  if (!x) stempel.push(x = { von: { lat: t.von.lat, lng: t.von.lng }, nach: { lat: q.lat, lng: q.lng }, werte: [] });
+  x.werte.push({ s, p, t: jetzt });
+  speichere('stempel', stempel);
+  vorabStand = 0;
+  const b = punktBeschriftung(q.i), m = p == null ? null : Math.round((s - p) / 60);
+  fahrtStatus(`Time stamp ${b.name || b.buchstabe}: ${dauer(s)}` + (m == null ? '' : ` (${m > 0 ? '+' : m < 0 ? '−' : '±'}${Math.abs(m)} min)`));
+  stempelPulsBis = jetzt + 8000;
+  setTimeout(zeigeStempel, 8100);
+}
+/** Uhr über dem Speichern-Symbol: nur Anzeige. Da, solange ein Stück gemessen wird; pulsiert bei einem neuen Stempel. */
+function zeigeStempel() {
+  const el = $('#stempel'), puls = Date.now() < stempelPulsBis;
+  const da = stempelAn() && !!F && !F.route.leer && (puls || (!!T && stempelVoraus().length > 0));
+  if (el.hidden === da) el.hidden = !da;
+  el.classList.toggle('puls', puls);
+  $('#fahrt').classList.toggle('mitstempel', da);
+}
+$('#stempel').innerHTML = STEMPEL_SVG;
+$('#stempelan').onchange = e => {
+  einst.stempel = e.target.checked;
+  speichere('einstellungen', einst);
+  setzeStempelFahrt(null);
+  if (F && F.eta) zeigeEta(F.eta, false);
+  berechneVorab(true);               // Zeiten auf Home mit bzw. ohne Stempel
+};
 
 // ------------------------------------------------------------ Abbiegebalken als Griff für die Suchbox
 /** Abbiegebalken = Griff für die Suchbox, darum immer da: ohne Anweisung (leere Karte, noch kein GPS) steht

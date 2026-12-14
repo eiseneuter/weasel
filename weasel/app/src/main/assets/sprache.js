@@ -20,6 +20,8 @@ const W = {
   'Language': ['Sprache', 'Limbă'],
   'Voice guidance': ['Sprachansagen', 'Ghidare vocală'],
   'Traffic on map': ['Verkehr auf der Karte', 'Trafic pe hartă'],
+  'Time stamps': ['Zeitstempel', 'Marcaje de timp'],
+  'Show average arrival time/duration (estimated / actual) between two stops.': ['Zeigt die durchschnittliche Ankunftszeit/Dauer (geschätzt / tatsächlich) zwischen zwei Stopps.', 'Arată ora medie de sosire/durata (estimată / reală) între două opriri.'],
   'Position marker': ['Positionsmarke', 'Marcaj poziție'],
   'Weasel triangle': ['Wiesel-Dreieck', 'Triunghi nevăstuică'],
   'Weasel car': ['Wiesel-Auto', 'Mașină nevăstuică'],
@@ -216,6 +218,7 @@ const MUSTER = [
     return (sp === 'de' ? t[0] : t[1]) + (m[2] || '') + (m[3] ? (sp === 'de' ? ' – bis ' : ' – până la ') + m[3] : '');
   }],
   [/^(.*, -?\d+ °C)( – risk of ice)?( – warning: (.+))?$/, (m, s) => m[1] + (m[2] ? (s === 'de' ? ' – Glättegefahr' : ' – pericol de polei') : '') + (m[3] ? (s === 'de' ? ' – Warnung: ' : ' – avertizare: ') + m[4] : '')],
+  [/^Time stamp (.*)$/s, 'Zeitstempel $1', 'Marcaj de timp $1'],
   [/^\+(\d+) min detour$/, '+$1 min Umweg', '+$1 min ocol'],
   [/^(\d+) of (\d+) free$/, '$1 von $2 frei', '$1 din $2 libere'],
   [/^(\d+) within 10 km – marked green on the map$/, '$1 im Umkreis von 10 km – grün auf der Karte markiert', '$1 pe o rază de 10 km – marcate cu verde pe hartă'],

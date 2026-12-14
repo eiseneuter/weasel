@@ -70,6 +70,8 @@
     </label>
     <label class="schalter"><input type="checkbox" id="ton"> Voice guidance</label>
     <label class="schalter"><input type="checkbox" id="verkehrkarte"> Traffic on map</label>
+    <label class="schalter"><input type="checkbox" id="stempelan"> Time stamps</label>
+    <p class="erklaerung">Show average arrival time/duration (estimated / actual) between two stops.</p>
     <label>Position marker
       <select id="marker"><option value="dreieck">Weasel triangle</option><option value="auto">Weasel car</option></select>
     </label>
@@ -103,9 +105,12 @@
         <button id="zueinst" class="kartenknopf" title="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.6 7.6 0 0 0-1.7-1L14.900 3.200h-4l-.4 2.700a7.600 7.600 0 0 0-1.700 1l-2.500-1-2 3.500L6.400 11a7.600 7.600 0 0 0 0 2l-2.100 1.600 2 3.500 2.500-1a7.600 7.600 0 0 0 1.700 1l.4 2.700h4l.4-2.700a7.600 7.600 0 0 0 1.700-1l2.500 1 2-3.500Z M12.900 15.500a3.500 3.500 0 1 1 0-7 3.500 3.500 0 0 1 0 7Z" fill-rule="evenodd"/></svg></button>
       </div>
     </div>
-    <button id="speichern" title="Save changes" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3.5 H16.5 L20.5 7.5 V20.5 H3.5 V3.5 Z M7.5 3.5 V9 H15 V3.5 M7 20.5 V14 H17 V20.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg></button>
   </div>
   <div id="warnung" hidden>Off route</div>
+  <div id="linksunten">
+    <div id="stempel" title="Time stamps" hidden></div>
+    <button id="speichern" title="Save changes" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3.5 H16.5 L20.5 7.5 V20.5 H3.5 V3.5 Z M7.5 3.5 V9 H15 V3.5 M7 20.5 V14 H17 V20.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg></button>
+  </div>
   <div class="knopfreihe" id="unten">
     <button id="zurueck" title="Home (drive keeps running)"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M5 15.5 L16 6 L27 15.5 M8.5 13.5 V25.5 H13.5 V19 H18.5 V25.5 H23.5 V13.5" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
   </div>

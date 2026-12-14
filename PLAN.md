@@ -452,3 +452,12 @@ Ziel: den Edit-Screen (Planer) schrittweise ersetzen; die PC-App bleibt außen v
 - Weg: ▶/❚❚-Knopf im Abbiegebalken, Statistik-Kasten, „Gemessene Fahrzeiten“ auf Home und das Einrechnen der gemessenen Abweichung in die Zeiten gespeicherter Routen (Kacheln und Ankunft zeigen jetzt die reine TomTom/HERE-Zeit). Gespeicherte Werte (`fahrzeiten`, `messung`) werden beim Start gelöscht.
 - Weg: Schalter „Record GPS log“ und das Schreiben der CSV-Dateien in Java (`einst.mitschnitt` gelöscht). Vorhandene Dateien im App-Ordner bleiben liegen.
 - Der Abbiegebalken bleibt Griff für die Suchbox.
+
+## Runde 77 – Zeitstempel (automatisch gemessene Fahrzeiten zwischen Stopps)
+- Schalter „Time stamps“ (`einst.stempel`, Standard an). Misst von selbst jedes Stück zwischen zwei ausdrücklich gesetzten Punkten (Start, Stopp, Ziel). Anker und die eigene Position zählen nicht: Position → Ziel ergibt keinen Stempel, Position → Stopp → Ziel einen.
+- Erreicht = ≤ 100 m am Punkt und auf der Strecke weit genug (Rundfahrten!). Weg dazwischen egal, Neuberechnung und App-Neustart unterbrechen nicht (`stempelFahrt`). Abfahrt = zuletzt am Punkt gestanden, der Aufenthalt zählt also nicht. Kein Stempel: Stopp ausgelassen, Abfahrt/Ankunft in einer GPS-Lücke > 2 min, mehr als 3 × Schätzung + 1 h.
+- `stempel` = [{ von, nach, werte: [{ s, p, t }] }], Orte auf 100 m genau, Richtung zählt, unabhängig von der Route.
+- Anzeige: Mittelwert aus aktueller Schätzung und allen Stempeln derselben Viertelstunde (Abfahrt am Anfang des Stücks; bei späteren Stücken die voraussichtliche Abfahrt dort). Gilt für Ankunft, Stopp-Tabelle und Route-Kacheln auf Home. Ohne passenden Stempel bleibt die Schätzung.
+- Zwischenzeiten je Stück kommen aus den TomTom-Anweisungen (`e.profil`) statt gleichmäßig nach der Strecke – auch die Stopp-Tabelle wird dadurch genauer.
+- Speichern-Symbol jetzt unten links über Home, darüber die Uhr (`#stempel`, nur Anzeige): da, solange ein Stück gemessen wird; pulsiert 8 s grün bei einem neuen Stempel, Statusfeld nennt Zeit und Abweichung.
+- Nachtrag: `umleitenUmSperren` bricht ab und beginnt neu, wenn sich während einer Abfrage die Routenpunkte ändern (sonst Absturz bzw. Umleitung im falschen Abschnitt). Version 0.4.
